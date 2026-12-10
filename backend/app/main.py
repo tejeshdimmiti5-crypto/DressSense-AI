@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, sqlite3, uuid
+import os, sqlite3, uuid, base64
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+import httpx
 from pydantic import BaseModel, Field
 
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).resolve().parents[1] / "dresssense.db")))
@@ -42,6 +43,10 @@ def init_db():
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id INTEGER REFERENCES users(id))""")
         columns = {r["name"] for r in con.execute("PRAGMA table_info(wardrobe)")}
         if "user_id" not in columns: con.execute("ALTER TABLE wardrobe ADD COLUMN user_id INTEGER REFERENCES users(id)")
+        con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
+            request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+            status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
+            result_json TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
         con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
             filename TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
@@ -184,7 +189,78 @@ PALETTES={"black":["white","cream","camel","silver","burgundy"],"white":["navy",
 def color_match(data:ColorIn):
     return {"base_color":data.base_color,"occasion":data.occasion,"matches":PALETTES.get(data.base_color.strip().lower(),["white","black","navy","beige","grey"]),"tip":"Use one dominant colour, one supporting neutral, and a small accent."}
 
+FAL_MODEL="fal-ai/fashn/tryon/v1.6"
+FAL_QUEUE="https://queue.fal.run"
+def owned_upload(filename:str,user_id:int):
+    with db() as con: row=con.execute("SELECT filename FROM user_uploads WHERE filename=? AND user_id=?",(filename,user_id)).fetchone()
+    path=UPLOAD_DIR/filename
+    if not row or not path.is_file(): raise HTTPException(404,"Uploaded image not found")
+    return path
+
 @app.get("/api/try-on/status")
 def try_on_status(user=Depends(current_user)):
-    configured=bool(os.getenv("TRYON_API_URL") and os.getenv("TRYON_API_KEY"))
-    return {"available":configured,"provider":"external" if configured else None,"message":"A virtual try-on provider is not configured. Set TRYON_API_URL and TRYON_API_KEY to enable a provider adapter." if not configured else "Provider credentials detected; provider-specific request adapter must be configured and verified."}
+    configured=bool(os.getenv("FAL_KEY"))
+    return {"available":configured,"provider":"fal.ai FASHN v1.6" if configured else None,"model":FAL_MODEL,"message":"Virtual try-on is ready to submit paid inference jobs." if configured else "Set FAL_KEY on the backend to enable real virtual try-on. Never put this key in the frontend."}
+
+@app.post("/api/try-on",status_code=202)
+async def submit_try_on(payload:dict,user=Depends(current_user)):
+    key=os.getenv("FAL_KEY")
+    if not key: raise HTTPException(503,"Virtual try-on is not configured. Add FAL_KEY to the backend environment.")
+    person_name=payload.get("person_image")
+    garment_name=payload.get("garment_image")
+    category=payload.get("category","auto")
+    if category not in ("tops","bottoms","one-pieces","auto"): raise HTTPException(422,"Invalid garment category")
+    if not isinstance(person_name,str) or not isinstance(garment_name,str): raise HTTPException(422,"person_image and garment_image filenames are required")
+    person_path=owned_upload(person_name,user["id"]); garment_path=owned_upload(garment_name,user["id"])
+    def data_uri(path:Path):
+        suffix=path.suffix.lower()
+        mime={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp"}.get(suffix)
+        if not mime: raise HTTPException(415,"Unsupported stored image type")
+        return f"data:{mime};base64,"+base64.b64encode(path.read_bytes()).decode("ascii")
+    body={"model_image":data_uri(person_path),"garment_image":data_uri(garment_path),"category":category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            response=await client.post(f"{FAL_QUEUE}/{FAL_MODEL}",headers={"Authorization":f"Key {key}","Content-Type":"application/json"},json=body)
+        if response.status_code>=400: raise HTTPException(502,f"Try-on provider rejected the request ({response.status_code})")
+        data=response.json()
+    except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
+    request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
+    if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)): raise HTTPException(502,"Provider returned an invalid queue response")
+    with db() as con:
+        con.execute("INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",(request_id,user["id"],status_url,response_url,"IN_QUEUE"));con.commit()
+    return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
+
+@app.get("/api/try-on/{request_id}")
+async def get_try_on(request_id:str,user=Depends(current_user)):
+    with db() as con: job=con.execute("SELECT * FROM tryon_jobs WHERE request_id=? AND user_id=?",(request_id,user["id"])).fetchone()
+    if not job: raise HTTPException(404,"Try-on request not found")
+    key=os.getenv("FAL_KEY")
+    if not key: raise HTTPException(503,"FAL_KEY is not configured")
+    headers={"Authorization":f"Key {key}"}
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            status_response=await client.get(job["status_url"],headers=headers)
+            if status_response.status_code>=400: raise HTTPException(502,"Could not read try-on job status")
+            status_data=status_response.json(); status=status_data.get("status","UNKNOWN")
+            result_data=None
+            if status=="COMPLETED":
+                result_response=await client.get(job["response_url"],headers=headers)
+                if result_response.status_code>=400: raise HTTPException(502,"Try-on completed but result retrieval failed")
+                result_data=result_response.json()
+    except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
+    images=[]
+    if result_data:
+        for image in result_data.get("images",[]):
+            image_url=image.get("url")
+            if not image_url: continue
+            async with httpx.AsyncClient(timeout=60,follow_redirects=True) as client:
+                media=await client.get(image_url)
+            mime=media.headers.get("content-type","").split(";")[0]
+            if media.status_code!=200 or mime not in ("image/png","image/jpeg","image/webp"): continue
+            ext={"image/png":".png","image/jpeg":".jpg","image/webp":".webp"}[mime]
+            filename=f"{uuid.uuid4().hex}{ext}";UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(media.content)
+            with db() as con: con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]));con.commit()
+            images.append({"filename":filename,"url":f"/api/uploads/{filename}"})
+        if not images: raise HTTPException(502,"Provider completed without a usable image result")
+    with db() as con: con.execute("UPDATE tryon_jobs SET status=?,result_json=? WHERE request_id=?",(status,str(images) if images else None,request_id));con.commit()
+    return {"request_id":request_id,"status":status,"queue_position":status_data.get("queue_position"),"images":images,"error":status_data.get("error")}
