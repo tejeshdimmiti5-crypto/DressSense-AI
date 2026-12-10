@@ -62,3 +62,9 @@ def test_try_on_status_explains_provider_requirement(client):
     headers=account(client)
     result=client.get("/api/try-on/status",headers=headers).json()
     assert result["available"] is False
+
+def test_try_on_submit_requires_provider_key(client,monkeypatch):
+    headers=account(client)
+    monkeypatch.delenv("FAL_KEY",raising=False)
+    response=client.post("/api/try-on",headers=headers,json={"person_image":"person.png","garment_image":"garment.png"})
+    assert response.status_code==503
