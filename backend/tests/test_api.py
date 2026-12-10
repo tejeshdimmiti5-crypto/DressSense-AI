@@ -1,25 +1,64 @@
-import os
+import pytest
 from fastapi.testclient import TestClient
-from app.main import app
-client=TestClient(app)
+from app import main as api
 
-def test_health():
-    assert client.get("/health").json()["status"]=="ok"
+@pytest.fixture
+def client(tmp_path,monkeypatch):
+    monkeypatch.setattr(api,"DB_PATH",tmp_path/"test.sqlite")
+    monkeypatch.setattr(api,"UPLOAD_DIR",tmp_path/"uploads")
+    monkeypatch.setattr(api,"JWT_SECRET","test-secret-that-is-only-for-tests")
+    api.init_db()
+    with TestClient(api.app) as c: yield c
 
-def test_wardrobe_crud():
-    created=client.post("/api/wardrobe",json={"name":"White shirt","category":"top","color":"white"})
+def account(client,email="person@example.com"):
+    response=client.post("/api/auth/register",json={"email":email,"password":"long-test-password"})
+    assert response.status_code==201
+    return {"Authorization":"Bearer "+response.json()["access_token"]}
+
+def test_health(client):
+    response=client.get("/health")
+    assert response.json()["status"]=="ok"
+    assert response.json()["auth_configured"] is True
+
+def test_register_duplicate_and_login(client):
+    account(client)
+    assert client.post("/api/auth/register",json={"email":"person@example.com","password":"long-test-password"}).status_code==409
+    assert client.post("/api/auth/login",json={"email":"person@example.com","password":"long-test-password"}).status_code==200
+    assert client.post("/api/auth/login",json={"email":"person@example.com","password":"wrong-password"}).status_code==401
+
+def test_wardrobe_requires_auth_and_crud(client):
+    assert client.get("/api/wardrobe").status_code==401
+    headers=account(client)
+    created=client.post("/api/wardrobe",headers=headers,json={"name":"White shirt","category":"top","color":"white"})
     assert created.status_code==201
     item=created.json()
-    assert client.patch(f"/api/wardrobe/{item['id']}",json={"color":"cream"}).json()["color"]=="cream"
-    assert client.delete(f"/api/wardrobe/{item['id']}").status_code==204
+    assert client.patch(f"/api/wardrobe/{item['id']}",headers=headers,json={"color":"cream"}).json()["color"]=="cream"
+    assert client.delete(f"/api/wardrobe/{item['id']}",headers=headers).status_code==204
 
-def test_recommendation():
+def test_users_cannot_read_or_delete_each_others_items(client):
+    first=account(client,"first@example.com")
+    second=account(client,"second@example.com")
+    item=client.post("/api/wardrobe",headers=first,json={"name":"Private jacket","category":"outerwear","color":"black"}).json()
+    assert client.get("/api/wardrobe",headers=second).json()==[]
+    assert client.delete(f"/api/wardrobe/{item['id']}",headers=second).status_code==404
+
+def test_recommendation_and_color_match(client):
     response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
-    assert response.status_code==200
-    assert len(response.json()["pieces"])>=2
-
-def test_color_match():
+    assert response.status_code==200 and len(response.json()["pieces"])>=2
     assert "navy" in client.post("/api/color-match",json={"base_color":"white"}).json()["matches"]
 
-def test_missing_wardrobe_item():
-    assert client.delete("/api/wardrobe/999999").status_code==404
+def test_upload_and_private_image_access(client):
+    owner=account(client,"owner@example.com")
+    stranger=account(client,"stranger@example.com")
+    png=b"\x89PNG\r\n\x1a\n"+b"\x00"*16
+    uploaded=client.post("/api/uploads",headers=owner,files={"file":("shirt.png",png,"image/png")})
+    assert uploaded.status_code==201
+    filename=uploaded.json()["filename"]
+    assert client.get("/api/uploads/"+filename,headers=owner).status_code==200
+    assert client.get("/api/uploads/"+filename,headers=stranger).status_code==404
+    assert client.post("/api/uploads",headers=owner,files={"file":("bad.txt",b"no","text/plain")}).status_code==415
+
+def test_try_on_status_explains_provider_requirement(client):
+    headers=account(client)
+    result=client.get("/api/try-on/status",headers=headers).json()
+    assert result["available"] is False
