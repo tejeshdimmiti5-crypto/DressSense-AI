@@ -58,6 +58,17 @@ def test_upload_and_private_image_access(client):
     assert client.get("/api/uploads/"+filename,headers=stranger).status_code==404
     assert client.post("/api/uploads",headers=owner,files={"file":("bad.txt",b"no","text/plain")}).status_code==415
 
+
+def test_upload_rejects_files_larger_than_limit(client):
+    headers = account(client, "large-upload@example.com")
+    oversized = b"\\x89PNG\\r\\n\\x1a\\n" + b"x" * (8 * 1024 * 1024)
+    response = client.post(
+        "/api/uploads",
+        headers=headers,
+        files={"file": ("large.png", oversized, "image/png")},
+    )
+    assert response.status_code == 413
+
 def test_try_on_status_explains_provider_requirement(client,monkeypatch):
     monkeypatch.delenv("FAL_KEY",raising=False)
     headers=account(client)
