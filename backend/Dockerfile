@@ -3,7 +3,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
-ENV DATABASE_PATH=/data/dresssense.db
-RUN mkdir -p /data
+ENV DATABASE_PATH=/data/dresssense.db UPLOAD_DIR=/data/uploads
+RUN mkdir -p /data/uploads
 EXPOSE 8000
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
