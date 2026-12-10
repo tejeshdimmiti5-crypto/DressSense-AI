@@ -211,6 +211,10 @@ async def submit_try_on(payload:dict,user=Depends(current_user)):
     category=payload.get("category","auto")
     if category not in ("tops","bottoms","one-pieces","auto"): raise HTTPException(422,"Invalid garment category")
     if not isinstance(person_name,str) or not isinstance(garment_name,str): raise HTTPException(422,"person_image and garment_image filenames are required")
+    daily_limit=max(1,int(os.getenv("TRYON_DAILY_LIMIT","5")))
+    with db() as con:
+        used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
+    if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
     person_path=owned_upload(person_name,user["id"]); garment_path=owned_upload(garment_name,user["id"])
     def data_uri(path:Path):
         suffix=path.suffix.lower()
