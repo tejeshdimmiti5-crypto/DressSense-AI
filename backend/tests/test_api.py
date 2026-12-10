@@ -176,6 +176,10 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
         json={"person_image": filename, "garment_image": filename, "category": "tops"},
     )
     assert response.status_code == 404
+    # Rejected uploads must release the quota reservation instead of consuming a paid try-on slot.
+    with api.db() as con:
+        remaining = con.execute("SELECT COUNT(*) FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()[0]
+    assert remaining == 0
 
 
 def test_try_on_status_reports_provider_model(client, monkeypatch):
