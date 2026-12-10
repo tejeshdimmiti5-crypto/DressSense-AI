@@ -58,7 +58,8 @@ def test_upload_and_private_image_access(client):
     assert client.get("/api/uploads/"+filename,headers=stranger).status_code==404
     assert client.post("/api/uploads",headers=owner,files={"file":("bad.txt",b"no","text/plain")}).status_code==415
 
-def test_try_on_status_explains_provider_requirement(client):
+def test_try_on_status_explains_provider_requirement(client,monkeypatch):
+    monkeypatch.delenv("FAL_KEY",raising=False)
     headers=account(client)
     result=client.get("/api/try-on/status",headers=headers).json()
     assert result["available"] is False
