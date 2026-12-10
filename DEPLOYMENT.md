@@ -4,10 +4,12 @@ DressSense AI has two independently deployed parts: a FastAPI API and a Vite sta
 
 ## 1. Deploy the backend
 
-Create a Docker web service from this repository.
+Create a Docker web service from this repository and configure its build paths to match the backend Dockerfile.
 
-- Dockerfile: `backend/Dockerfile`
-- Docker build context: repository root
+- Root directory / Docker build context: `backend`
+- Dockerfile path (relative to the root directory): `Dockerfile`
+
+The backend Dockerfile copies `requirements.txt` and `app/` from its build context, so using the repository root as the context will fail.
 - Health check path: `/health`
 - Attach a persistent disk at `/var/data`
 
