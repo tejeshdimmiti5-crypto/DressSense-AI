@@ -102,7 +102,7 @@ def current_user(token:str|None=Depends(oauth2_scheme)):
     return dict(user)
 
 @app.get("/health")
-def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"try_on_configured":bool(os.getenv("TRYON_API_URL") and os.getenv("TRYON_API_KEY"))}
+def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"try_on_configured":bool(os.getenv("FAL_KEY"))}
 
 @app.post("/api/auth/register",status_code=201)
 def register(data:RegisterIn):
