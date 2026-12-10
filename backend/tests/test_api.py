@@ -68,3 +68,14 @@ def test_try_on_submit_requires_provider_key(client,monkeypatch):
     monkeypatch.delenv("FAL_KEY",raising=False)
     response=client.post("/api/try-on",headers=headers,json={"person_image":"person.png","garment_image":"garment.png"})
     assert response.status_code==503
+
+def test_try_on_daily_quota_blocks_extra_paid_calls(client,monkeypatch):
+    headers=account(client)
+    monkeypatch.setenv("FAL_KEY","test-key")
+    monkeypatch.setenv("TRYON_DAILY_LIMIT","1")
+    with api.db() as con:
+        con.execute("INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
+                    ("already-used",1,"https://queue.fal.run/status","https://queue.fal.run/result","IN_QUEUE"))
+        con.commit()
+    response=client.post("/api/try-on",headers=headers,json={"person_image":"p.png","garment_image":"g.png"})
+    assert response.status_code==429
