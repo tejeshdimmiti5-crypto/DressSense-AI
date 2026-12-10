@@ -4,6 +4,8 @@ services:
     ports: ["8000:8000"]
     environment:
       DATABASE_PATH: /data/dresssense.db
+      UPLOAD_DIR: /data/uploads
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in your .env file}
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080
     volumes:
       - dresssense_data:/data
