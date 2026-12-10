@@ -162,6 +162,9 @@ def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
 @app.patch("/api/wardrobe/{item_id}")
 def update_wardrobe(item_id:int,patch:WardrobePatch,user=Depends(current_user)):
     values=patch.model_dump(exclude_unset=True)
+    for field in ("name", "category", "color", "season", "occasion"):
+        if field in values and values[field] is None:
+            raise HTTPException(422, f"{field} cannot be null")
     if not values: raise HTTPException(400,"No fields supplied")
     if "image_url" in values:
         validate_owned_image(values["image_url"], user["id"])
