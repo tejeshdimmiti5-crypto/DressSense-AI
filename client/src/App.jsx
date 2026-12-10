@@ -29,6 +29,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [category, setCategory] = useState('tops')
+  const [garmentPhotoType, setGarmentPhotoType] = useState('flat-lay')
   const [resultUrl, setResultUrl] = useState('')
   const personInput = useRef(null)
   const garmentInput = useRef(null)
@@ -68,6 +69,7 @@ function App() {
     body.append('person_image', person.file)
     body.append('garment_image', garment.file)
     body.append('category', category)
+    body.append('garment_photo_type', garmentPhotoType)
     setBusy(true)
     setNotice('Generating your try-on. The first request may take longer while the model loads.')
     try {
@@ -118,7 +120,7 @@ function App() {
             <div className="panel-heading"><span className="number">02</span><div><h3>Choose an outfit</h3><p>Upload a screenshot or paste a product link.</p></div></div>
             <div className="source-tabs"><button className={sourceMode === 'upload' ? 'selected' : ''} onClick={() => {setSourceMode('upload'); setNotice('')}} type="button">Upload image</button><button className={sourceMode === 'url' ? 'selected' : ''} onClick={() => {setSourceMode('url'); setNotice('')}} type="button">Product URL</button></div>
             {sourceMode === 'upload' ? <UploadTile title="Add outfit image" subtitle="Screenshot or product photo · JPG or PNG" accept="image/jpeg,image/png,image/webp" file={garment} onFile={(f) => setImage(setGarment, f)} inputRef={garmentInput} kind="garment" /> : <div className="url-entry"><label htmlFor="product-url">PASTE PRODUCT LINK</label><input id="product-url" value={productUrl} onChange={(e) => setProductUrl(e.target.value)} placeholder="https://store.com/product/..." /><p>Some stores block automated image access. If a link cannot be read, upload a screenshot instead.</p></div>}
-            {sourceMode === 'upload' && <label className="category-field">GARMENT CATEGORY<select value={category} onChange={(event) => setCategory(event.target.value)}><option value="tops">Tops</option><option value="bottoms">Bottoms</option><option value="one-pieces">Dresses / one-pieces</option></select></label>}
+            {sourceMode === 'upload' && <label className="category-field">GARMENT CATEGORY<select value={category} onChange={(event) => setCategory(event.target.value)}><option value="tops">Tops</option><option value="bottoms">Bottoms</option><option value="one-pieces">Dresses / one-pieces</option></select><span>IMAGE TYPE</span><select value={garmentPhotoType} onChange={(event) => setGarmentPhotoType(event.target.value)}><option value="flat-lay">Flat-lay product photo</option><option value="model">Worn on a model</option></select></label>}
             <div className="privacy-note"><span>✳</span> Only use product images you have permission to use.</div>
           </section>
         </div>
