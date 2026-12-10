@@ -106,6 +106,20 @@ def current_user(token:str|None=Depends(oauth2_scheme)):
     if not user: raise HTTPException(401,"Account no longer exists")
     return dict(user)
 
+def validate_owned_image(filename: str | None, user_id: int):
+    if not filename:
+        return
+    # Wardrobe records store only server-generated upload filenames, never arbitrary paths.
+    if Path(filename).name != filename or filename in {".", ".."}:
+        raise HTTPException(422, "Choose an image uploaded to your account")
+    with db() as con:
+        owned = con.execute(
+            "SELECT 1 FROM user_uploads WHERE filename=? AND user_id=?",
+            (filename, user_id),
+        ).fetchone()
+    if not owned:
+        raise HTTPException(422, "Choose an image uploaded to your account")
+
 @app.get("/health")
 def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"try_on_configured":bool(os.getenv("FAL_KEY"))}
 
@@ -136,6 +150,7 @@ def list_wardrobe(user=Depends(current_user)):
 
 @app.post("/api/wardrobe", status_code=201)
 def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
+    validate_owned_image(item.image_url, user["id"])
     with db() as con:
         cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?)",
           (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]));con.commit()
@@ -146,6 +161,8 @@ def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
 def update_wardrobe(item_id:int,patch:WardrobePatch,user=Depends(current_user)):
     values=patch.model_dump(exclude_unset=True)
     if not values: raise HTTPException(400,"No fields supplied")
+    if "image_url" in values:
+        validate_owned_image(values["image_url"], user["id"])
     with db() as con:
         if not con.execute("SELECT id FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone(): raise HTTPException(404,"Item not found")
         assignments=", ".join(f"{k}=?" for k in values)
