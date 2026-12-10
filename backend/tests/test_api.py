@@ -219,6 +219,39 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
     assert remaining == 0
 
 
+
+def test_try_on_status_rejects_malformed_provider_json(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    headers = account(client)
+    with api.db() as con:
+        con.execute(
+            "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
+            ("malformed-status", 1, "https://queue.fal.run/status", "https://queue.fal.run/result", "IN_QUEUE"),
+        )
+        con.commit()
+
+    class InvalidJsonResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            raise ValueError("not JSON")
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            return InvalidJsonResponse()
+
+    monkeypatch.setattr(api.httpx, "AsyncClient", lambda **kwargs: FakeAsyncClient())
+    response = client.get("/api/try-on/malformed-status", headers=headers)
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Provider returned an invalid job status"
+
 def test_try_on_status_reports_provider_model(client, monkeypatch):
     monkeypatch.setenv("FAL_KEY", "test-provider-key")
     headers = account(client)
