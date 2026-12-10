@@ -51,6 +51,7 @@ The frontend defaults to `http://localhost:8000`. Set `VITE_TRYON_API_URL` in th
 - `person_image`: JPG, PNG, or WEBP (max 12 MB)
 - `garment_image`: JPG, PNG, or WEBP (max 12 MB)
 - `category`: `tops`, `bottoms`, or `one-pieces`
+- `garment_photo_type`: `flat-lay` (default) or `model`
 
 Returns a PNG image. Product URL extraction is not implemented; the browser must upload a garment image.
 
