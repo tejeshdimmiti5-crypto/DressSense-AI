@@ -19,7 +19,7 @@ python -m venv .venv
 # macOS/Linux: source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r server/requirements.txt
-git clone https://github.com/fashn-AI/fashn-vton-1.5.git .cache/fashn-vton-1.5
+git clone https://github.com/fashn-AI/fashn-vton-1.5.git server/.cache/fashn-vton-1.5
 python .cache/fashn-vton-1.5/scripts/download_weights.py --weights-dir ./server/weights
 ```
 
@@ -30,7 +30,7 @@ The model weights are not stored in this repository. Keep `server/weights` out o
 From the repository root:
 
 ```bash
-FASHN_WEIGHTS_DIR=./server/weights uvicorn server.main:app --host 0.0.0.0 --port 8000
+FASHN_WEIGHTS_DIR=./server/weights uvicorn server.main:app --host 127.0.0.1 --port 8000
 ```
 
 On Windows PowerShell:
