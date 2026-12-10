@@ -2,7 +2,6 @@ import hmac
 import io
 import os
 import threading
-from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -62,12 +61,12 @@ async def read_image(upload: UploadFile, label: str) -> Image.Image:
         raise HTTPException(status_code=400, detail=f"{label} is empty.")
     try:
         with Image.open(io.BytesIO(data)) as probe:
+            if probe.width * probe.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(status_code=413, detail=f"{label} dimensions are too large.")
             probe.verify()
         image = Image.open(io.BytesIO(data)).convert("RGB")
-    except (UnidentifiedImageError, OSError, ValueError):
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(status_code=400, detail=f"{label} is not a valid image.") from None
-    if image.width * image.height > MAX_IMAGE_PIXELS:
-        raise HTTPException(status_code=413, detail=f"{label} dimensions are too large.")
     return image
 
 
@@ -86,11 +85,14 @@ async def try_on(
     person_image: UploadFile = File(...),
     garment_image: UploadFile = File(...),
     category: str = Form("tops"),
+    garment_photo_type: str = Form("flat-lay"),
     x_api_key: str | None = Header(default=None),
 ):
     authorize(x_api_key)
     if category not in {"tops", "bottoms", "one-pieces"}:
         raise HTTPException(status_code=422, detail="category must be tops, bottoms, or one-pieces.")
+    if garment_photo_type not in {"model", "flat-lay"}:
+        raise HTTPException(status_code=422, detail="garment_photo_type must be model or flat-lay.")
 
     person = await read_image(person_image, "Person photo")
     garment = await read_image(garment_image, "Garment photo")
@@ -99,6 +101,7 @@ async def try_on(
             person_image=person,
             garment_image=garment,
             category=category,
+            garment_photo_type=garment_photo_type,
         )
         output = io.BytesIO()
         result.images[0].save(output, format="PNG")
