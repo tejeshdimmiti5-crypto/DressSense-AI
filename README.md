@@ -62,6 +62,8 @@ npm run dev
 - `POST /api/recommendations`
 - `POST /api/color-match`
 - `GET /api/try-on/status` (reports provider readiness)
+- `POST /api/try-on` (queues a paid FASHN v1.6 job; authenticated)
+- `GET /api/try-on/{request_id}` (polls and returns a private generated image; authenticated)
 
 ## Environment
 
