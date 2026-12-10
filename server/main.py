@@ -9,7 +9,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
-from fashn_vton import TryOnPipeline
 
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -36,6 +35,8 @@ app.add_middleware(
 
 _pipeline = None
 _pipeline_lock = threading.Lock()
+_inference_lock = threading.Lock()
+NUM_TIMESTEPS = max(20, min(50, int(os.getenv('FASHN_NUM_TIMESTEPS', '20'))))
 
 
 def get_pipeline():
@@ -48,6 +49,8 @@ def get_pipeline():
                         f"Model weights not found at {WEIGHTS_DIR}. "
                         "Download FASHN VTON v1.5 weights before running inference."
                     )
+                from fashn_vton import TryOnPipeline
+
                 _pipeline = TryOnPipeline(weights_dir=str(WEIGHTS_DIR))
     return _pipeline
 
@@ -72,12 +75,16 @@ async def read_image(upload: UploadFile, label: str) -> Image.Image:
 
 
 def run_inference(person: Image.Image, garment: Image.Image, category: str, garment_photo_type: str):
-    return get_pipeline()(
-        person_image=person,
-        garment_image=garment,
-        category=category,
-        garment_photo_type=garment_photo_type,
-    )
+    # Serialize GPU work to avoid concurrent requests exhausting device memory.
+    with _inference_lock:
+        return get_pipeline()(
+            person_image=person,
+            garment_image=garment,
+            category=category,
+            garment_photo_type=garment_photo_type,
+            num_timesteps=NUM_TIMESTEPS,
+            num_samples=1,
+        )
 
 
 def authorize(api_key: str | None):
