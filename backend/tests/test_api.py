@@ -197,3 +197,23 @@ def test_registration_does_not_create_account_when_jwt_secret_missing(client, mo
     with api.db() as con:
         count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     assert count == 0
+
+
+def test_wardrobe_rejects_another_users_uploaded_image(client):
+    owner = account(client, "image-owner@example.com")
+    stranger = account(client, "image-stranger@example.com")
+    filename = "owner-private.png"
+    api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"private")
+    with api.db() as con:
+        con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)", (filename, 1))
+        con.commit()
+    payload = {"name": "Private shirt", "category": "top", "color": "white", "image_url": filename}
+    assert client.post("/api/wardrobe", headers=stranger, json=payload).status_code == 422
+    own_item = client.post("/api/wardrobe", headers=stranger, json={**payload, "image_url": ""})
+    assert own_item.status_code == 201
+    assert client.patch(
+        f"/api/wardrobe/{own_item.json()['id']}",
+        headers=stranger,
+        json={"image_url": filename},
+    ).status_code == 422
