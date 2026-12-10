@@ -111,6 +111,7 @@ def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0"
 
 @app.post("/api/auth/register",status_code=201)
 def register(data:RegisterIn):
+    if not JWT_SECRET: raise HTTPException(503, "Authentication is not configured: set JWT_SECRET")
     email=data.email.strip().lower()
     if "@" not in email or "." not in email.rsplit("@",1)[-1]: raise HTTPException(422,"Enter a valid email address")
     with db() as con:
