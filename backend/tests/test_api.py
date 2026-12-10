@@ -64,6 +64,12 @@ def test_try_on_status_explains_provider_requirement(client,monkeypatch):
     result=client.get("/api/try-on/status",headers=headers).json()
     assert result["available"] is False
 
+def test_try_on_rejects_invalid_garment_category(client,monkeypatch):
+    headers=account(client)
+    monkeypatch.setenv("FAL_KEY","test-key")
+    response=client.post("/api/try-on",headers=headers,json={"person_image":"person.png","garment_image":"garment.png","category":"hats"})
+    assert response.status_code==422
+
 def test_try_on_submit_requires_provider_key(client,monkeypatch):
     headers=account(client)
     monkeypatch.delenv("FAL_KEY",raising=False)
