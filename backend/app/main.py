@@ -2,6 +2,7 @@ from __future__ import annotations
 import os, sqlite3, uuid, base64, json
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Literal
 import jwt
 from pwdlib import PasswordHash
@@ -82,6 +83,10 @@ class RecommendationIn(BaseModel):
 class ColorIn(BaseModel):
     base_color: str
     occasion: str = "everyday"
+class TryOnIn(BaseModel):
+    person_image: str = Field(min_length=1, max_length=100)
+    garment_image: str = Field(min_length=1, max_length=100)
+    category: Literal["tops", "bottoms", "one-pieces", "auto"] = "auto"
 
 def issue_token(user_id:int):
     if not JWT_SECRET: raise HTTPException(503, "Authentication is not configured: set JWT_SECRET")
@@ -203,14 +208,12 @@ def try_on_status(user=Depends(current_user)):
     return {"available":configured,"provider":"fal.ai FASHN v1.6" if configured else None,"model":FAL_MODEL,"message":"Virtual try-on is ready to submit paid inference jobs." if configured else "Set FAL_KEY on the backend to enable real virtual try-on. Never put this key in the frontend."}
 
 @app.post("/api/try-on",status_code=202)
-async def submit_try_on(payload:dict,user=Depends(current_user)):
+async def submit_try_on(payload:TryOnIn,user=Depends(current_user)): 
     key=os.getenv("FAL_KEY")
     if not key: raise HTTPException(503,"Virtual try-on is not configured. Add FAL_KEY to the backend environment.")
-    person_name=payload.get("person_image")
-    garment_name=payload.get("garment_image")
-    category=payload.get("category","auto")
-    if category not in ("tops","bottoms","one-pieces","auto"): raise HTTPException(422,"Invalid garment category")
-    if not isinstance(person_name,str) or not isinstance(garment_name,str): raise HTTPException(422,"person_image and garment_image filenames are required")
+    person_name=payload.person_image
+    garment_name=payload.garment_image
+    category=payload.category
     daily_limit=max(1,int(os.getenv("TRYON_DAILY_LIMIT","5")))
     with db() as con:
         used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
@@ -230,6 +233,8 @@ async def submit_try_on(payload:dict,user=Depends(current_user)):
     except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
     request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
     if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)): raise HTTPException(502,"Provider returned an invalid queue response")
+    if any(urlparse(v).scheme != "https" or urlparse(v).hostname != "queue.fal.run" for v in (status_url,response_url)):
+        raise HTTPException(502,"Provider returned an unexpected queue URL")
     with db() as con:
         con.execute("INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",(request_id,user["id"],status_url,response_url,"IN_QUEUE"));con.commit()
     return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
@@ -259,12 +264,28 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
         for image in result_data.get("images",[]):
             image_url=image.get("url")
             if not image_url: continue
-            async with httpx.AsyncClient(timeout=60,follow_redirects=True) as client:
-                media=await client.get(image_url)
-            mime=media.headers.get("content-type","").split(";")[0]
-            if media.status_code!=200 or mime not in ("image/png","image/jpeg","image/webp"): continue
+            parsed=urlparse(image_url)
+            if parsed.scheme!="https" or not parsed.hostname or not (parsed.hostname=="fal.media" or parsed.hostname.endswith(".fal.media")): continue
+            try:
+                chunks=[];total=0;too_large=False
+                async with httpx.AsyncClient(timeout=60,follow_redirects=False) as client:
+                    async with client.stream("GET",image_url) as media:
+                        mime=media.headers.get("content-type","").split(";")[0]
+                        if media.status_code!=200 or mime not in ("image/png","image/jpeg","image/webp"): continue
+                        declared=media.headers.get("content-length")
+                        if declared and int(declared)>12*1024*1024: continue
+                        async for chunk in media.aiter_bytes():
+                            total+=len(chunk)
+                            if total>12*1024*1024:
+                                too_large=True;break
+                            chunks.append(chunk)
+                if too_large: continue
+                image_bytes=b"".join(chunks)
+            except (httpx.HTTPError,ValueError): continue
+            signatures={"image/jpeg":image_bytes.startswith(b"\\xff\\xd8\\xff"),"image/png":image_bytes.startswith(b"\\x89PNG\\r\\n\\x1a\\n"),"image/webp":len(image_bytes)>12 and image_bytes[:4]==b"RIFF" and image_bytes[8:12]==b"WEBP"}
+            if not signatures[mime]: continue
             ext={"image/png":".png","image/jpeg":".jpg","image/webp":".webp"}[mime]
-            filename=f"{uuid.uuid4().hex}{ext}";UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(media.content)
+            filename=f"{uuid.uuid4().hex}{ext}";UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(image_bytes)
             with db() as con: con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]));con.commit()
             images.append({"filename":filename,"url":f"/api/uploads/{filename}"})
         if not images: raise HTTPException(502,"Provider completed without a usable image result")
