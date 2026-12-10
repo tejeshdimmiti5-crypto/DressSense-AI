@@ -226,36 +226,61 @@ def try_on_status(user=Depends(current_user)):
     return {"available":configured,"provider":"fal.ai FASHN v1.6" if configured else None,"model":FAL_MODEL,"message":"Virtual try-on is ready to submit paid inference jobs." if configured else "Set FAL_KEY on the backend to enable real virtual try-on. Never put this key in the frontend."}
 
 @app.post("/api/try-on",status_code=202)
-async def submit_try_on(payload:TryOnIn,user=Depends(current_user)): 
+async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
     key=os.getenv("FAL_KEY")
     if not key: raise HTTPException(503,"Virtual try-on is not configured. Add FAL_KEY to the backend environment.")
-    person_name=payload.person_image
-    garment_name=payload.garment_image
-    category=payload.category
     daily_limit=max(1,int(os.getenv("TRYON_DAILY_LIMIT","5")))
+    reservation_id=f"pending-{uuid.uuid4().hex}"
+    # Reserve quota under a write lock so parallel requests cannot exceed the paid-call limit.
     with db() as con:
+        con.execute("BEGIN IMMEDIATE")
         used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
-    if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
-    person_path=owned_upload(person_name,user["id"]); garment_path=owned_upload(garment_name,user["id"])
-    def data_uri(path:Path):
-        suffix=path.suffix.lower()
-        mime={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp"}.get(suffix)
-        if not mime: raise HTTPException(415,"Unsupported stored image type")
-        return f"data:{mime};base64,"+base64.b64encode(path.read_bytes()).decode("ascii")
-    body={"model_image":data_uri(person_path),"garment_image":data_uri(garment_path),"category":category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
+        if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
+        con.execute(
+            "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
+            (reservation_id,user["id"],f"{FAL_QUEUE}/pending",f"{FAL_QUEUE}/pending","SUBMITTING"),
+        )
+        con.commit()
     try:
+        person_path=owned_upload(payload.person_image,user["id"])
+        garment_path=owned_upload(payload.garment_image,user["id"])
+        def data_uri(path:Path):
+            suffix=path.suffix.lower()
+            mime={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp"}.get(suffix)
+            if not mime: raise HTTPException(415,"Unsupported stored image type")
+            return f"data:{mime};base64,"+base64.b64encode(path.read_bytes()).decode("ascii")
+        body={"model_image":data_uri(person_path),"garment_image":data_uri(garment_path),"category":payload.category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
         async with httpx.AsyncClient(timeout=45) as client:
             response=await client.post(f"{FAL_QUEUE}/{FAL_MODEL}",headers={"Authorization":f"Key {key}","Content-Type":"application/json"},json=body)
         if response.status_code>=400: raise HTTPException(502,f"Try-on provider rejected the request ({response.status_code})")
-        data=response.json()
-    except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
-    request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
-    if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)): raise HTTPException(502,"Provider returned an invalid queue response")
-    if any(urlparse(v).scheme != "https" or urlparse(v).hostname != "queue.fal.run" for v in (status_url,response_url)):
-        raise HTTPException(502,"Provider returned an unexpected queue URL")
-    with db() as con:
-        con.execute("INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",(request_id,user["id"],status_url,response_url,"IN_QUEUE"));con.commit()
-    return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
+        try:
+            data=response.json()
+        except ValueError as exc:
+            raise HTTPException(502,"Provider returned an invalid queue response") from exc
+        if not isinstance(data,dict): raise HTTPException(502,"Provider returned an invalid queue response")
+        request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
+        if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)):
+            raise HTTPException(502,"Provider returned an invalid queue response")
+        if any(urlparse(v).scheme!="https" or urlparse(v).hostname!="queue.fal.run" for v in (status_url,response_url)):
+            raise HTTPException(502,"Provider returned an unexpected queue URL")
+        with db() as con:
+            cur=con.execute(
+                "UPDATE tryon_jobs SET request_id=?,status_url=?,response_url=?,status='IN_QUEUE' WHERE request_id=? AND user_id=?",
+                (request_id,status_url,response_url,reservation_id,user["id"]),
+            )
+            con.commit()
+            if not cur.rowcount: raise HTTPException(500,"Could not save the try-on request")
+        return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
+    except httpx.HTTPError as exc:
+        with db() as con:
+            con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
+            con.commit()
+        raise HTTPException(502,"Could not reach the virtual try-on provider") from exc
+    except Exception:
+        with db() as con:
+            con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
+            con.commit()
+        raise
 
 @app.get("/api/try-on/{request_id}")
 async def get_try_on(request_id:str,user=Depends(current_user)):
