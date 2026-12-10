@@ -4,7 +4,7 @@ This service connects the browser upload flow to **FASHN VTON v1.5**. It runs lo
 
 ## Requirements
 
-- Python 3.10+ (use the version supported by the upstream FASHN project)
+- Python 3.10–3.12 (the upstream package currently declares support for Python 3.10, 3.11, and 3.12)
 - NVIDIA GPU with CUDA for practical inference; CPU mode is supported by the upstream pipeline but will be much slower
 - About 2 GB of FASHN model weights, plus the human-parser weights downloaded on first use
 - Review the upstream model and third-party component licenses before commercial use
@@ -20,7 +20,7 @@ python -m venv .venv
 python -m pip install --upgrade pip
 python -m pip install -r server/requirements.txt
 git clone https://github.com/fashn-AI/fashn-vton-1.5.git server/.cache/fashn-vton-1.5
-python .cache/fashn-vton-1.5/scripts/download_weights.py --weights-dir ./server/weights
+python server/.cache/fashn-vton-1.5/scripts/download_weights.py --weights-dir ./server/weights
 ```
 
 The model weights are not stored in this repository. Keep `server/weights` out of Git.
