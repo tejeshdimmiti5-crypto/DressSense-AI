@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Shirt, Sparkles, Layers3, Palette, Plus, Trash2, Sun, CloudRain, Search, WandSparkles, Heart, ArrowUpRight, LoaderCircle } from "lucide-react";
 
-const API = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+const API_VALUE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API = (/^https?:\/\//i.test(API_VALUE) ? API_VALUE : `https://${API_VALUE}`).replace(/\/+$/, "");
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 type Item = {id:number;name:string;category:string;color:string;season:string;occasion:string;image_url?:string};
 type Look = {title:string;pieces:string[];styling_tip:string;disclaimer:string};
