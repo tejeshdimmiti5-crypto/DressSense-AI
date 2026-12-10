@@ -224,12 +224,12 @@ def owned_upload(filename:str,user_id:int):
 
 @app.get("/api/try-on/status")
 def try_on_status(user=Depends(current_user)):
-    configured=bool(os.getenv("FAL_KEY"))
+    configured=bool(os.getenv("FAL_KEY", "").strip())
     return {"available":configured,"provider":"fal.ai FASHN v1.6" if configured else None,"model":FAL_MODEL,"message":"Virtual try-on is ready to submit paid inference jobs." if configured else "Set FAL_KEY on the backend to enable real virtual try-on. Never put this key in the frontend."}
 
 @app.post("/api/try-on",status_code=202)
 async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
-    key=os.getenv("FAL_KEY")
+    key=os.getenv("FAL_KEY", "").strip()
     if not key: raise HTTPException(503,"Virtual try-on is not configured. Add FAL_KEY to the backend environment.")
     daily_limit=max(1,int(os.getenv("TRYON_DAILY_LIMIT","5")))
     reservation_id=f"pending-{uuid.uuid4().hex}"
@@ -297,16 +297,31 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
         async with httpx.AsyncClient(timeout=45) as client:
             status_response=await client.get(job["status_url"],headers=headers)
             if status_response.status_code>=400: raise HTTPException(502,"Could not read try-on job status")
-            status_data=status_response.json(); status=status_data.get("status","UNKNOWN")
+            try:
+                status_data=status_response.json()
+            except ValueError as exc:
+                raise HTTPException(502,"Provider returned an invalid job status") from exc
+            if not isinstance(status_data,dict):
+                raise HTTPException(502,"Provider returned an invalid job status")
+            status=status_data.get("status","UNKNOWN")
+            if not isinstance(status,str):
+                status="UNKNOWN"
             result_data=None
             if status=="COMPLETED":
                 result_response=await client.get(job["response_url"],headers=headers)
                 if result_response.status_code>=400: raise HTTPException(502,"Try-on completed but result retrieval failed")
-                result_data=result_response.json()
+                try:
+                    result_data=result_response.json()
+                except ValueError as exc:
+                    raise HTTPException(502,"Provider returned an invalid try-on result") from exc
+                if not isinstance(result_data,dict):
+                    raise HTTPException(502,"Provider returned an invalid try-on result")
     except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
     images=[]
     if result_data:
         for image in result_data.get("images",[]):
+            if not isinstance(image,dict):
+                continue
             image_url=image.get("url")
             if not image_url: continue
             parsed=urlparse(image_url)
