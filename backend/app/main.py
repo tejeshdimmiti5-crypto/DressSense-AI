@@ -1,14 +1,24 @@
 from __future__ import annotations
-import os, sqlite3
+import os, sqlite3, uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
-from fastapi import FastAPI, HTTPException
+import jwt
+from pwdlib import PasswordHash
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
+from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).resolve().parents[1] / "dresssense.db")))
-app = FastAPI(title="DressSense AI API", version="1.0.0")
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(Path(__file__).resolve().parents[1] / "uploads")))
+JWT_SECRET = os.getenv("JWT_SECRET", "")
+JWT_ALGORITHM = "HS256"
+TOKEN_MINUTES = int(os.getenv("TOKEN_MINUTES", "720"))
+password_hash = PasswordHash.recommended()
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
+app = FastAPI(title="DressSense AI API", version="1.1.0")
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if x.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
@@ -22,14 +32,28 @@ def db():
 
 def init_db():
     with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
         con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL,
             color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
             occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id INTEGER REFERENCES users(id))""")
+        columns = {r["name"] for r in con.execute("PRAGMA table_info(wardrobe)")}
+        if "user_id" not in columns: con.execute("ALTER TABLE wardrobe ADD COLUMN user_id INTEGER REFERENCES users(id)")
+        con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
+            filename TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
         con.commit()
 init_db()
 
+class RegisterIn(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=10, max_length=128)
+class LoginIn(BaseModel):
+    email: str
+    password: str
 class WardrobeIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     category: Literal["top","bottom","dress","shoes","outerwear","accessory"]
@@ -37,7 +61,6 @@ class WardrobeIn(BaseModel):
     season: str = "all-season"
     occasion: str = "casual"
     image_url: str = ""
-
 class WardrobePatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     category: Literal["top","bottom","dress","shoes","outerwear","accessory"] | None = None
@@ -45,84 +68,123 @@ class WardrobePatch(BaseModel):
     season: str | None = None
     occasion: str | None = None
     image_url: str | None = None
-
 class RecommendationIn(BaseModel):
     occasion: str = "casual"
     style: str = "minimal"
     weather: str = "mild"
-    preferred_colors: list[str] = []
-    wardrobe: list[WardrobeIn] = []
-
+    preferred_colors: list[str] = Field(default_factory=list)
+    wardrobe: list[WardrobeIn] = Field(default_factory=list)
 class ColorIn(BaseModel):
     base_color: str
     occasion: str = "everyday"
 
-PALETTES = {
- "black":["white","cream","camel","silver","burgundy"], "white":["navy","denim","olive","black","tan"],
- "blue":["white","beige","grey","brown","cream"], "navy":["white","camel","light blue","burgundy","grey"],
- "red":["black","white","denim","cream","navy"], "green":["cream","brown","black","white","tan"],
- "beige":["white","brown","olive","navy","black"], "pink":["white","grey","navy","cream","denim"],
- "brown":["cream","blue","white","olive","black"], "grey":["black","white","navy","pink","burgundy"]
-}
-def recommend(data: RecommendationIn):
-    items = data.wardrobe
-    by = {k: [x for x in items if x.category == k] for k in ("top","bottom","dress","shoes","outerwear","accessory")}
-    if by["dress"]:
-        main = by["dress"][0]
-        pieces = [main.name]
-    elif by["top"] and by["bottom"]:
-        pieces = [by["top"][0].name, by["bottom"][0].name]
-    else:
-        pieces = ["A well-fitted top", "neutral trousers or jeans"]
-    if by["shoes"]: pieces.append(by["shoes"][0].name)
-    else: pieces.append("clean sneakers or occasion-appropriate shoes")
-    if data.weather.lower() in ("cold","cool","rainy") and by["outerwear"]: pieces.append(by["outerwear"][0].name)
-    elif data.weather.lower() in ("cold","cool","rainy"): pieces.append("a light, weather-appropriate layer")
-    if by["accessory"]: pieces.append(by["accessory"][0].name)
-    color = (data.preferred_colors[0] if data.preferred_colors else (items[0].color if items else "navy")).lower()
-    return {"title": f"{data.style.title()} {data.occasion.title()} Look", "occasion":data.occasion,
-      "style":data.style,"weather":data.weather,"pieces":pieces,
-      "styling_tip":f"Keep the palette cohesive around {color}; balance proportions and choose accessories that suit the occasion.",
-      "disclaimer":"Rule-based styling suggestion, not an AI-generated try-on."}
+def issue_token(user_id:int):
+    if not JWT_SECRET: raise HTTPException(503, "Authentication is not configured: set JWT_SECRET")
+    import datetime
+    now=datetime.datetime.now(datetime.timezone.utc)
+    return jwt.encode({"sub":str(user_id),"iat":now,"exp":now+datetime.timedelta(minutes=TOKEN_MINUTES)},JWT_SECRET,algorithm=JWT_ALGORITHM)
+
+def current_user(token:str|None=Depends(oauth2_scheme)):
+    if not token: raise HTTPException(401,"Sign in required",headers={"WWW-Authenticate":"Bearer"})
+    if not JWT_SECRET: raise HTTPException(503,"Authentication is not configured")
+    try:
+        payload=jwt.decode(token,JWT_SECRET,algorithms=[JWT_ALGORITHM])
+        user_id=int(payload["sub"])
+    except (jwt.InvalidTokenError,KeyError,ValueError):
+        raise HTTPException(401,"Invalid or expired session",headers={"WWW-Authenticate":"Bearer"})
+    with db() as con: user=con.execute("SELECT id,email FROM users WHERE id=?",(user_id,)).fetchone()
+    if not user: raise HTTPException(401,"Account no longer exists")
+    return dict(user)
 
 @app.get("/health")
-def health(): return {"status":"ok","service":"dresssense-api","version":"1.0.0"}
+def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"try_on_configured":bool(os.getenv("TRYON_API_URL") and os.getenv("TRYON_API_KEY"))}
+
+@app.post("/api/auth/register",status_code=201)
+def register(data:RegisterIn):
+    email=data.email.strip().lower()
+    if "@" not in email or "." not in email.rsplit("@",1)[-1]: raise HTTPException(422,"Enter a valid email address")
+    with db() as con:
+        try:
+            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?)",(email,password_hash.hash(data.password)));con.commit()
+        except sqlite3.IntegrityError: raise HTTPException(409,"An account with this email already exists")
+    return {"access_token":issue_token(cur.lastrowid),"token_type":"bearer","email":email}
+
+@app.post("/api/auth/login")
+def login(data:LoginIn):
+    with db() as con: user=con.execute("SELECT * FROM users WHERE email=?",(data.email.strip().lower(),)).fetchone()
+    if not user or not password_hash.verify(data.password,user["password_hash"]): raise HTTPException(401,"Incorrect email or password")
+    return {"access_token":issue_token(user["id"]),"token_type":"bearer","email":user["email"]}
+
+@app.get("/api/auth/me")
+def me(user=Depends(current_user)): return user
 
 @app.get("/api/wardrobe")
-def list_wardrobe():
-    with db() as con: rows=con.execute("SELECT * FROM wardrobe ORDER BY id DESC").fetchall()
+def list_wardrobe(user=Depends(current_user)):
+    with db() as con: rows=con.execute("SELECT * FROM wardrobe WHERE user_id=? ORDER BY id DESC",(user["id"],)).fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/wardrobe", status_code=201)
-def add_wardrobe(item: WardrobeIn):
+def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
     with db() as con:
-        cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url) VALUES(?,?,?,?,?,?)",
-          (item.name,item.category,item.color,item.season,item.occasion,item.image_url)); con.commit()
-        row=con.execute("SELECT * FROM wardrobe WHERE id=?",(cur.lastrowid,)).fetchone()
+        cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?)",
+          (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]));con.commit()
+        row=con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(cur.lastrowid,user["id"])).fetchone()
     return dict(row)
 
 @app.patch("/api/wardrobe/{item_id}")
-def update_wardrobe(item_id:int, patch:WardrobePatch):
+def update_wardrobe(item_id:int,patch:WardrobePatch,user=Depends(current_user)):
     values=patch.model_dump(exclude_unset=True)
     if not values: raise HTTPException(400,"No fields supplied")
     with db() as con:
-        if not con.execute("SELECT id FROM wardrobe WHERE id=?",(item_id,)).fetchone(): raise HTTPException(404,"Item not found")
+        if not con.execute("SELECT id FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone(): raise HTTPException(404,"Item not found")
         assignments=", ".join(f"{k}=?" for k in values)
-        con.execute(f"UPDATE wardrobe SET {assignments} WHERE id=?",(*values.values(),item_id)); con.commit()
-        return dict(con.execute("SELECT * FROM wardrobe WHERE id=?",(item_id,)).fetchone())
+        con.execute(f"UPDATE wardrobe SET {assignments} WHERE id=? AND user_id=?",(*values.values(),item_id,user["id"]));con.commit()
+        return dict(con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone())
 
-@app.delete("/api/wardrobe/{item_id}", status_code=204)
-def delete_wardrobe(item_id:int):
+@app.delete("/api/wardrobe/{item_id}",status_code=204)
+def delete_wardrobe(item_id:int,user=Depends(current_user)):
     with db() as con:
-        cur=con.execute("DELETE FROM wardrobe WHERE id=?",(item_id,)); con.commit()
+        cur=con.execute("DELETE FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"]));con.commit()
         if not cur.rowcount: raise HTTPException(404,"Item not found")
 
-@app.post("/api/recommendations")
-def recommendations(data:RecommendationIn): return recommend(data)
+@app.post("/api/uploads",status_code=201)
+async def upload_image(file:UploadFile=File(...),user=Depends(current_user)):
+    allowed={"image/jpeg":".jpg","image/png":".png","image/webp":".webp"}
+    if file.content_type not in allowed: raise HTTPException(415,"Only JPEG, PNG and WebP images are accepted")
+    data=await file.read(8*1024*1024+1)
+    if len(data)>8*1024*1024: raise HTTPException(413,"Image must be 8 MB or smaller")
+    signatures={"image/jpeg":data.startswith(b"\xff\xd8\xff"),"image/png":data.startswith(b"\x89PNG\r\n\x1a\n"),"image/webp":len(data)>12 and data[:4]==b"RIFF" and data[8:12]==b"WEBP"}
+    if not signatures[file.content_type]: raise HTTPException(415,"File contents do not match the declared image type")
+    filename=f"{uuid.uuid4().hex}{allowed[file.content_type]}"
+    UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(data)
+    with db() as con: con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]));con.commit()
+    return {"filename":filename,"url":f"/api/uploads/{filename}"}
 
+@app.get("/api/uploads/{filename}")
+def get_upload(filename:str,user=Depends(current_user)):
+    with db() as con: owned=con.execute("SELECT filename FROM user_uploads WHERE filename=? AND user_id=?",(filename,user["id"])).fetchone()
+    if not owned: raise HTTPException(404,"Image not found")
+    path=UPLOAD_DIR/filename
+    if not path.is_file(): raise HTTPException(404,"Image file missing")
+    return FileResponse(path)
+
+@app.post("/api/recommendations")
+def recommendations(data:RecommendationIn): 
+    items=data.wardrobe
+    by={k:[x for x in items if x.category==k] for k in ("top","bottom","dress","shoes","outerwear","accessory")}
+    pieces=[by["dress"][0].name] if by["dress"] else ([by["top"][0].name] if by["top"] else ["A well-fitted top"])+([by["bottom"][0].name] if by["bottom"] else ["neutral trousers or jeans"])
+    pieces.append(by["shoes"][0].name if by["shoes"] else "clean, occasion-appropriate shoes")
+    if data.weather.lower() in ("cold","cool","rainy"): pieces.append(by["outerwear"][0].name if by["outerwear"] else "a weather-appropriate layer")
+    if by["accessory"]: pieces.append(by["accessory"][0].name)
+    anchor=(data.preferred_colors or [items[0].color if items else "navy"])[0].lower()
+    return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,"style":data.style,"weather":data.weather,"pieces":pieces,"styling_tip":f"Build around {anchor}; balance proportions and keep accessories appropriate to the occasion.","disclaimer":"Rule-based styling recommendation. This is not an AI-generated virtual try-on."}
+
+PALETTES={"black":["white","cream","camel","silver","burgundy"],"white":["navy","denim","olive","black","tan"],"blue":["white","beige","grey","brown","cream"],"navy":["white","camel","light blue","burgundy","grey"],"red":["black","white","denim","cream","navy"],"green":["cream","brown","black","white","tan"],"beige":["white","brown","olive","navy","black"],"pink":["white","grey","navy","cream","denim"],"brown":["cream","blue","white","olive","black"],"grey":["black","white","navy","pink","burgundy"]}
 @app.post("/api/color-match")
 def color_match(data:ColorIn):
-    key=data.base_color.strip().lower()
-    matches=PALETTES.get(key,["white","black","navy","beige","grey"])
-    return {"base_color":data.base_color,"occasion":data.occasion,"matches":matches,
-            "tip":"Use one dominant colour, one supporting neutral, and a small accent."}
+    return {"base_color":data.base_color,"occasion":data.occasion,"matches":PALETTES.get(data.base_color.strip().lower(),["white","black","navy","beige","grey"]),"tip":"Use one dominant colour, one supporting neutral, and a small accent."}
+
+@app.get("/api/try-on/status")
+def try_on_status(user=Depends(current_user)):
+    configured=bool(os.getenv("TRYON_API_URL") and os.getenv("TRYON_API_KEY"))
+    return {"available":configured,"provider":"external" if configured else None,"message":"A virtual try-on provider is not configured. Set TRYON_API_URL and TRYON_API_KEY to enable a provider adapter." if not configured else "Provider credentials detected; provider-specific request adapter must be configured and verified."}
