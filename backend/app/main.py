@@ -282,7 +282,7 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
                 if too_large: continue
                 image_bytes=b"".join(chunks)
             except (httpx.HTTPError,ValueError): continue
-            signatures={"image/jpeg":image_bytes.startswith(b"\\xff\\xd8\\xff"),"image/png":image_bytes.startswith(b"\\x89PNG\\r\\n\\x1a\\n"),"image/webp":len(image_bytes)>12 and image_bytes[:4]==b"RIFF" and image_bytes[8:12]==b"WEBP"}
+            signatures={"image/jpeg":image_bytes.startswith(b"\xff\xd8\xff"),"image/png":image_bytes.startswith(b"\x89PNG\r\n\x1a\n"),"image/webp":len(image_bytes)>12 and image_bytes[:4]==b"RIFF" and image_bytes[8:12]==b"WEBP"}
             if not signatures[mime]: continue
             ext={"image/png":".png","image/jpeg":".jpg","image/webp":".webp"}[mime]
             filename=f"{uuid.uuid4().hex}{ext}";UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(image_bytes)
