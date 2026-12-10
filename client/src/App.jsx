@@ -33,8 +33,11 @@ function App() {
 
   useEffect(() => () => {
     if (person?.preview) URL.revokeObjectURL(person.preview)
+  }, [person])
+
+  useEffect(() => () => {
     if (garment?.preview) URL.revokeObjectURL(garment.preview)
-  }, [person, garment])
+  }, [garment])
 
   function setImage(setter, file) {
     setter(file ? { name: file.name, size: file.size, preview: URL.createObjectURL(file), type: file.type } : null)
