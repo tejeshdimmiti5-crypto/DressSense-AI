@@ -86,3 +86,102 @@ def test_try_on_daily_quota_blocks_extra_paid_calls(client,monkeypatch):
         con.commit()
     response=client.post("/api/try-on",headers=headers,json={"person_image":"p.png","garment_image":"g.png"})
     assert response.status_code==429
+
+def test_try_on_submission_queues_owned_images(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    monkeypatch.setenv("TRYON_DAILY_LIMIT", "5")
+    headers = account(client)
+    person_name = "person.png"
+    garment_name = "garment.png"
+    api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    image_bytes = b"\\x89PNG\\r\\n\\x1a\\n" + b"test-image"
+    (api.UPLOAD_DIR / person_name).write_bytes(image_bytes)
+    (api.UPLOAD_DIR / garment_name).write_bytes(image_bytes)
+    with api.db() as con:
+        con.execute(
+            "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
+            (person_name, 1),
+        )
+        con.execute(
+            "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
+            (garment_name, 1),
+        )
+        con.commit()
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "request_id": "queued-request-123",
+                "status_url": "https://queue.fal.run/queued-request-123/status",
+                "response_url": "https://queue.fal.run/queued-request-123",
+            }
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, headers, json):
+            assert url == f"{api.FAL_QUEUE}/{api.FAL_MODEL}"
+            assert headers["Authorization"] == "Key test-provider-key"
+            assert json["model_image"].startswith("data:image/png;base64,")
+            assert json["garment_image"].startswith("data:image/png;base64,")
+            assert json["enable_safety_checker"] is True
+            return FakeResponse()
+
+    monkeypatch.setattr(api.httpx, "AsyncClient", lambda **kwargs: FakeAsyncClient())
+    response = client.post(
+        "/api/try-on",
+        headers=headers,
+        json={
+            "person_image": person_name,
+            "garment_image": garment_name,
+            "category": "tops",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["request_id"] == "queued-request-123"
+    assert response.json()["status"] == "IN_QUEUE"
+    with api.db() as con:
+        job = con.execute(
+            "SELECT user_id,status FROM tryon_jobs WHERE request_id=?",
+            ("queued-request-123",),
+        ).fetchone()
+    assert job["user_id"] == 1
+    assert job["status"] == "IN_QUEUE"
+
+
+def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    owner = account(client, "owner@example.com")
+    stranger = account(client, "stranger@example.com")
+    api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    filename = "private-person.png"
+    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"test")
+    with api.db() as con:
+        con.execute(
+            "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
+            (filename, 1),
+        )
+        con.commit()
+    response = client.post(
+        "/api/try-on",
+        headers=stranger,
+        json={"person_image": filename, "garment_image": filename, "category": "tops"},
+    )
+    assert response.status_code == 404
+
+
+def test_try_on_status_reports_provider_model(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    headers = account(client)
+    response = client.get("/api/try-on/status", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["available"] is True
+    assert response.json()["model"] == "fal-ai/fashn/tryon/v1.6"
