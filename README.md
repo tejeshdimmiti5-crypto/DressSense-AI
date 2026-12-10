@@ -6,7 +6,7 @@ A personal fashion studio with account-scoped wardrobes, outfit recommendations,
 
 - Email/password registration and sign-in using Argon2 password hashes and signed JWT sessions.
 - User-scoped wardrobe CRUD; one account cannot read or modify another account's items.
-- Private JPEG, PNG and WebP image uploads (8 MB limit, content signature checks).
+- Private JPEG, PNG and WebP image uploads (8 MB limit, content signature checks).\n- Real virtual try-on integration with fal.ai FASHN v1.6, queue submission, status polling and private result storage (requires a paid fal.ai account/API key).
 - Outfit suggestions based on occasion, style, weather and wardrobe pieces.
 - Rule-based colour palette suggestions.
 - Docker Compose with persistent database and image storage.
@@ -65,7 +65,7 @@ npm run dev
 
 | Variable | Purpose |
 |---|---|
-| `JWT_SECRET` | Required signing secret for sessions; never commit it |
+| `JWT_SECRET` | Required signing secret for sessions; never commit it |\n| `FAL_KEY` | Optional fal.ai API key for paid FASHN virtual try-on; backend only |
 | `DATABASE_PATH` | SQLite database path |
 | `UPLOAD_DIR` | Persistent image upload directory |
 | `CORS_ORIGINS` | Comma-separated allowed frontend origins |
@@ -76,8 +76,12 @@ npm run dev
 
 Deploy the backend as a persistent web service and mount a persistent disk for both `DATABASE_PATH` and `UPLOAD_DIR`. Set `JWT_SECRET` to a strong secret and set `CORS_ORIGINS` to the exact deployed frontend origin. Deploy the frontend as a static Vite site with build command `npm install && npm run build`, output directory `dist`, and `VITE_API_URL` set to the backend URL. Rebuild the frontend whenever that URL changes.
 
-## Virtual try-on: honest status
+## Virtual try-on
 
-The app currently provides wardrobe image upload, but it does **not** yet perform garment transfer or generate try-on images. A real try-on model/provider must be selected, credentials configured, and its request/response contract implemented and tested. The `/api/try-on/status` endpoint makes this dependency explicit; no mock result is presented as a real try-on.
+The frontend accepts a person photo and a garment photo. The backend verifies that both uploads belong to the signed-in account, submits them as base64 data URIs to the fal.ai `fal-ai/fashn/tryon/v1.6` queue, polls the returned provider URLs, downloads the generated image, and stores the result as a private account-owned upload. The provider key is never exposed to the browser.
 
-Before production, also configure HTTPS, backups, rate limiting, email verification/password reset, monitoring, and a managed database/object store appropriate to expected traffic.
+Set `FAL_KEY` on the backend to enable generation. Without it, the app reports the feature as unavailable and does not return a fake result. Each generation is a paid third-party inference request; review current fal.ai pricing and data-retention terms before enabling it for users. Users should upload only photos they have the right to use and consent to process.
+
+## Production hardening still required
+
+Before a public launch, configure HTTPS, a strong unique JWT secret, persistent database and image storage, backups, rate limiting and usage quotas (especially for paid inference), email verification/password reset, monitoring, and a managed database/object store. Review provider privacy/retention terms and add clear user consent before sending photos to the provider.
