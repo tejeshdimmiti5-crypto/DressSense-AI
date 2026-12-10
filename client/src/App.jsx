@@ -64,7 +64,7 @@ function App() {
     if (!person) return setNotice('Upload a clear, full-body photo first.')
     if (sourceMode === 'url') return setNotice('Product-link importing is not connected yet. Switch to Upload image and add a garment photo.')
     if (!garment) return setNotice('Upload a clothing screenshot or product image.')
-    const apiBase = (import.meta.env.VITE_TRYON_API_URL || 'http://localhost:8000').replace(/\\/$/, '')
+    const apiBase = (import.meta.env.VITE_TRYON_API_URL || 'http://localhost:8000').replace(/\/$/, '')
     const body = new FormData()
     body.append('person_image', person.file)
     body.append('garment_image', garment.file)
