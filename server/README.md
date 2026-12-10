@@ -53,7 +53,7 @@ The frontend defaults to `http://localhost:8000`. Set `VITE_TRYON_API_URL` in th
 - `category`: `tops`, `bottoms`, or `one-pieces`
 - `garment_photo_type`: `flat-lay` (default) or `model`
 
-Returns a PNG image. Product URL extraction is not implemented; the browser must upload a garment image.
+The backend uses 20 inference steps by default for a faster first preview; set `FASHN_NUM_TIMESTEPS` between 20 and 50 to trade speed for quality. Returns a PNG image. Product URL extraction is not implemented; the browser must upload a garment image.
 
 ## Security and deployment
 
