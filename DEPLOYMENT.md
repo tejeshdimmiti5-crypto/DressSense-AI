@@ -2,6 +2,14 @@
 
 DressSense AI has two independently deployed parts: a FastAPI API and a Vite static frontend. The backend must use persistent storage because SQLite and uploaded images are stored on disk.
 
+## 0. Render Blueprint (prepared)
+
+A root-level `render.yaml` now defines the backend Docker service, a 1 GB persistent disk mounted at `/data`, and the frontend static site. It also wires the frontend host into backend CORS and the backend host into the frontend API URL. The blueprint is configured for Singapore and automatic sync is disabled.
+
+To use it, open the Render Dashboard and review the DressSense Blueprint sync. The backend uses the paid Starter service plan because Render persistent disks are not available on its free web-service plan. Render reported that payment information is required before it can plan/apply this backend service. Review the exact charge in Render before approving the sync; no services have been created by this setup yet. The static frontend uses Render's default static-site plan.
+
+The blueprint leaves `FAL_KEY` unsynced so you can add it privately in the backend service Environment page after deployment. A generated `JWT_SECRET` is configured by the blueprint.
+
 ## 1. Deploy the backend
 
 Create a Docker web service from this repository and configure its build paths to match the backend Dockerfile.
