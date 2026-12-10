@@ -27,7 +27,9 @@ app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True
 @contextmanager
 def db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=15)
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 15000")
     con.row_factory = sqlite3.Row
     try: yield con
     finally: con.close()
@@ -58,31 +60,31 @@ class RegisterIn(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=10, max_length=128)
 class LoginIn(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
 class WardrobeIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     category: Literal["top","bottom","dress","shoes","outerwear","accessory"]
     color: str = Field(min_length=1, max_length=40)
-    season: str = "all-season"
-    occasion: str = "casual"
-    image_url: str = ""
+    season: str = Field(default="all-season", min_length=1, max_length=30)
+    occasion: str = Field(default="casual", min_length=1, max_length=40)
+    image_url: str = Field(default="", max_length=100)
 class WardrobePatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     category: Literal["top","bottom","dress","shoes","outerwear","accessory"] | None = None
-    color: str | None = None
-    season: str | None = None
-    occasion: str | None = None
-    image_url: str | None = None
+    color: str | None = Field(default=None, min_length=1, max_length=40)
+    season: str | None = Field(default=None, min_length=1, max_length=30)
+    occasion: str | None = Field(default=None, min_length=1, max_length=40)
+    image_url: str | None = Field(default=None, max_length=100)
 class RecommendationIn(BaseModel):
-    occasion: str = "casual"
-    style: str = "minimal"
-    weather: str = "mild"
+    occasion: str = Field(default="casual", min_length=1, max_length=40)
+    style: str = Field(default="minimal", min_length=1, max_length=40)
+    weather: str = Field(default="mild", min_length=1, max_length=30)
     preferred_colors: list[str] = Field(default_factory=list)
     wardrobe: list[WardrobeIn] = Field(default_factory=list)
 class ColorIn(BaseModel):
-    base_color: str
-    occasion: str = "everyday"
+    base_color: str = Field(min_length=1, max_length=40)
+    occasion: str = Field(default="everyday", min_length=1, max_length=40)
 class TryOnIn(BaseModel):
     person_image: str = Field(min_length=1, max_length=100)
     garment_image: str = Field(min_length=1, max_length=100)
