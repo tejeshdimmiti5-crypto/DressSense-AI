@@ -42,6 +42,32 @@ def test_users_cannot_read_or_delete_each_others_items(client):
     assert client.get("/api/wardrobe",headers=second).json()==[]
     assert client.delete(f"/api/wardrobe/{item['id']}",headers=second).status_code==404
 
+
+def test_wardrobe_patch_rejects_null_or_invalid_required_values(client):
+    headers = account(client)
+    item = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "Everyday shirt", "category": "top", "color": "white"},
+    ).json()
+    assert client.patch(
+        f"/api/wardrobe/{item['id']}", headers=headers, json={"color": None}
+    ).status_code == 422
+    assert client.patch(
+        f"/api/wardrobe/{item['id']}", headers=headers, json={"color": ""}
+    ).status_code == 422
+    assert client.patch(
+        f"/api/wardrobe/{item['id']}", headers=headers, json={"season": ""}
+    ).status_code == 422
+
+
+def test_login_rejects_unbounded_credentials(client):
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "person@example.com", "password": "x" * 129},
+    )
+    assert response.status_code == 422
+
 def test_recommendation_and_color_match(client):
     response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
     assert response.status_code==200 and len(response.json()["pieces"])>=2
