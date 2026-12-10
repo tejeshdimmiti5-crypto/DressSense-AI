@@ -7,6 +7,7 @@ services:
       UPLOAD_DIR: /data/uploads
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in your .env file}
       FAL_KEY: ${FAL_KEY:-}
+      TRYON_DAILY_LIMIT: ${TRYON_DAILY_LIMIT:-5}
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080
     volumes:
       - dresssense_data:/data
