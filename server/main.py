@@ -8,6 +8,7 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
 from fashn_vton import TryOnPipeline
 
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
@@ -70,6 +71,15 @@ async def read_image(upload: UploadFile, label: str) -> Image.Image:
     return image
 
 
+def run_inference(person: Image.Image, garment: Image.Image, category: str, garment_photo_type: str):
+    return get_pipeline()(
+        person_image=person,
+        garment_image=garment,
+        category=category,
+        garment_photo_type=garment_photo_type,
+    )
+
+
 def authorize(api_key: str | None):
     if API_KEY and (not api_key or not hmac.compare_digest(api_key, API_KEY)):
         raise HTTPException(status_code=401, detail="Invalid or missing API key.")
@@ -97,12 +107,7 @@ async def try_on(
     person = await read_image(person_image, "Person photo")
     garment = await read_image(garment_image, "Garment photo")
     try:
-        result = get_pipeline()(
-            person_image=person,
-            garment_image=garment,
-            category=category,
-            garment_photo_type=garment_photo_type,
-        )
+        result = await run_in_threadpool(run_inference, person, garment, category, garment_photo_type)
         output = io.BytesIO()
         result.images[0].save(output, format="PNG")
     except Exception:
