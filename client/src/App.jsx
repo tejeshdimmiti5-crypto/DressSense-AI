@@ -41,6 +41,10 @@ function App() {
     if (garment?.preview) URL.revokeObjectURL(garment.preview)
   }, [garment])
 
+  useEffect(() => () => {
+    if (resultUrl) URL.revokeObjectURL(resultUrl)
+  }, [resultUrl])
+
   function setImage(setter, file) {
     if (file && !['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
       setNotice('Choose a JPG, PNG, or WEBP image.')
