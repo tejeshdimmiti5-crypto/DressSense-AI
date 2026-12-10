@@ -6,7 +6,8 @@ A personal fashion studio with account-scoped wardrobes, outfit recommendations,
 
 - Email/password registration and sign-in using Argon2 password hashes and signed JWT sessions.
 - User-scoped wardrobe CRUD; one account cannot read or modify another account's items.
-- Private JPEG, PNG and WebP image uploads (8 MB limit, content signature checks).\n- Real virtual try-on integration with fal.ai FASHN v1.6, queue submission, status polling and private result storage (requires a paid fal.ai account/API key).
+- Private JPEG, PNG and WebP image uploads (8 MB limit, content signature checks).
+- Real virtual try-on integration with fal.ai FASHN v1.6, queue submission, status polling and private result storage (requires a paid fal.ai account/API key).
 - Outfit suggestions based on occasion, style, weather and wardrobe pieces.
 - Rule-based colour palette suggestions.
 - Docker Compose with persistent database and image storage.
@@ -65,7 +66,8 @@ npm run dev
 
 | Variable | Purpose |
 |---|---|
-| `JWT_SECRET` | Required signing secret for sessions; never commit it |\n| `FAL_KEY` | Optional fal.ai API key for paid FASHN virtual try-on; backend only |
+| `JWT_SECRET` | Required signing secret for sessions; never commit it |
+| `FAL_KEY` | Optional fal.ai API key for paid FASHN virtual try-on; backend only |
 | `DATABASE_PATH` | SQLite database path |
 | `UPLOAD_DIR` | Persistent image upload directory |
 | `CORS_ORIGINS` | Comma-separated allowed frontend origins |
