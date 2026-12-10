@@ -185,3 +185,15 @@ def test_try_on_status_reports_provider_model(client, monkeypatch):
     assert response.status_code == 200
     assert response.json()["available"] is True
     assert response.json()["model"] == "fal-ai/fashn/tryon/v1.6"
+
+
+def test_registration_does_not_create_account_when_jwt_secret_missing(client, monkeypatch):
+    monkeypatch.setattr(api, "JWT_SECRET", "")
+    response = client.post(
+        "/api/auth/register",
+        json={"email": "unconfigured@example.com", "password": "long-test-password"},
+    )
+    assert response.status_code == 503
+    with api.db() as con:
+        count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    assert count == 0
