@@ -1,0 +1,18 @@
+services:
+  api:
+    build: ./backend
+    ports: ["8000:8000"]
+    environment:
+      DATABASE_PATH: /data/dresssense.db
+      CORS_ORIGINS: http://localhost:5173,http://localhost:8080
+    volumes:
+      - dresssense_data:/data
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:8000
+    ports: ["8080:80"]
+    depends_on: [api]
+volumes:
+  dresssense_data:
