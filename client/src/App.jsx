@@ -91,8 +91,6 @@ function App() {
     }
   }
 
-  const canTry = Boolean(person && (sourceMode === 'upload' ? garment : productUrl.trim()))
-
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -119,14 +117,14 @@ function App() {
           <section className="input-panel">
             <div className="panel-heading"><span className="number">02</span><div><h3>Choose an outfit</h3><p>Upload a screenshot or paste a product link.</p></div></div>
             <div className="source-tabs"><button className={sourceMode === 'upload' ? 'selected' : ''} onClick={() => {setSourceMode('upload'); setNotice('')}} type="button">Upload image</button><button className={sourceMode === 'url' ? 'selected' : ''} onClick={() => {setSourceMode('url'); setNotice('')}} type="button">Product URL</button></div>
-            {sourceMode === 'upload' ? <UploadTile title="Add outfit image" subtitle="Screenshot or product photo · JPG or PNG" accept="image/jpeg,image/png,image/webp" file={garment} onFile={(f) => setImage(setGarment, f)} inputRef={garmentInput} kind="garment" /> : <div className="url-entry"><label htmlFor="product-url">PASTE PRODUCT LINK</label><input id="product-url" value={productUrl} onChange={(e) => setProductUrl(e.target.value)} placeholder="https://store.com/product/..." /><p>Some stores block automated image access. If a link cannot be read, upload a screenshot instead.</p></div>}
+            {sourceMode === 'upload' ? <UploadTile title="Add outfit image" subtitle="Screenshot or product photo · JPG or PNG" accept="image/jpeg,image/png,image/webp" file={garment} onFile={(f) => setImage(setGarment, f)} inputRef={garmentInput} kind="garment" /> : <div className="url-entry"><label htmlFor="product-url">PASTE PRODUCT LINK</label><input id="product-url" value={productUrl} onChange={(e) => setProductUrl(e.target.value)} placeholder="https://store.com/product/..." /><p>Product-link importing is not connected yet. Upload a garment screenshot or product photo to generate a try-on.</p></div>}
             {sourceMode === 'upload' && <label className="category-field">GARMENT CATEGORY<select value={category} onChange={(event) => setCategory(event.target.value)}><option value="tops">Tops</option><option value="bottoms">Bottoms</option><option value="one-pieces">Dresses / one-pieces</option></select><span>IMAGE TYPE</span><select value={garmentPhotoType} onChange={(event) => setGarmentPhotoType(event.target.value)}><option value="flat-lay">Flat-lay product photo</option><option value="model">Worn on a model</option></select></label>}
             <div className="privacy-note"><span>✳</span> Only use product images you have permission to use.</div>
           </section>
         </div>
 
         <div className="preview-panel">
-          <div className="preview-copy"><span className="section-kicker">03 · YOUR RESULT</span><h3>Your look, reimagined.</h3><p>Your generated try-on will appear here once the AI service is connected.</p></div>
+          <div className="preview-copy"><span className="section-kicker">03 · YOUR RESULT</span><h3>Your look, reimagined.</h3><p>Your AI-generated preview will appear here after you submit your photos.</p></div>
           <div className="preview-stage">
             {person ? <div className="preview-person"><img src={person.preview} alt="Your uploaded photo" /><span>Your photo</span></div> : <div className="preview-placeholder"><span>＋</span><small>YOUR PHOTO</small></div>}
             <div className="preview-arrow">＋</div>
@@ -137,7 +135,7 @@ function App() {
         </div>
 
         {notice && <div className="notice" role="status">{notice}</div>}
-        <div className="action-row"><p>Visual preview only · Not a guarantee of garment size or physical fit.</p><button className="try-button" type="button" onClick={handleGenerate} disabled={busy || !person || (sourceMode === 'upload' && !garment)}>{busy ? 'Generating…' : 'Generate my try-on'} <span>↗</span></button></div>
+        <div className="action-row"><p>Visual preview only · Not a guarantee of garment size or physical fit.</p><button className="try-button" type="button" onClick={handleGenerate} disabled={busy || !person || sourceMode !== 'upload' || !garment}>{busy ? 'Generating…' : 'Generate my try-on'} <span>↗</span></button></div>
       </section>
 
       <section className="how-section" id="how"><span className="section-kicker">SIMPLE BY DESIGN</span><h2>Three steps to a new look.</h2><div className="how-grid"><article><b>01</b><h3>Add your photo</h3><p>Upload a clear picture of yourself.</p></article><article><b>02</b><h3>Pick any outfit</h3><p>Use a clothing screenshot or product link.</p></article><article><b>03</b><h3>See the possibility</h3><p>AI creates a visual preview of the look.</p></article></div></section>
