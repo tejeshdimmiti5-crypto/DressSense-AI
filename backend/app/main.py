@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, sqlite3, uuid, base64
+import os, sqlite3, uuid, base64, json
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
@@ -234,6 +234,8 @@ async def submit_try_on(payload:dict,user=Depends(current_user)):
 async def get_try_on(request_id:str,user=Depends(current_user)):
     with db() as con: job=con.execute("SELECT * FROM tryon_jobs WHERE request_id=? AND user_id=?",(request_id,user["id"])).fetchone()
     if not job: raise HTTPException(404,"Try-on request not found")
+    if job["status"]=="COMPLETED" and job["result_json"]:
+        return {"request_id":request_id,"status":"COMPLETED","images":json.loads(job["result_json"])}
     key=os.getenv("FAL_KEY")
     if not key: raise HTTPException(503,"FAL_KEY is not configured")
     headers={"Authorization":f"Key {key}"}
@@ -262,5 +264,5 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
             with db() as con: con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]));con.commit()
             images.append({"filename":filename,"url":f"/api/uploads/{filename}"})
         if not images: raise HTTPException(502,"Provider completed without a usable image result")
-    with db() as con: con.execute("UPDATE tryon_jobs SET status=?,result_json=? WHERE request_id=?",(status,str(images) if images else None,request_id));con.commit()
+    with db() as con: con.execute("UPDATE tryon_jobs SET status=?,result_json=? WHERE request_id=?",(status,json.dumps(images) if images else None,request_id));con.commit()
     return {"request_id":request_id,"status":status,"queue_position":status_data.get("queue_position"),"images":images,"error":status_data.get("error")}
