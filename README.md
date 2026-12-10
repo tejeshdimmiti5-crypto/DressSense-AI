@@ -80,7 +80,7 @@ npm run dev
 
 ## Deployment notes
 
-Deploy the backend as a persistent web service and mount a persistent disk for both `DATABASE_PATH` and `UPLOAD_DIR`. Set `JWT_SECRET` to a strong secret and set `CORS_ORIGINS` to the exact deployed frontend origin. Deploy the frontend as a static Vite site with build command `npm install && npm run build`, output directory `dist`, and `VITE_API_URL` set to the backend URL. Rebuild the frontend whenever that URL changes.
+Deploy the backend as a Docker service using `backend/` as the build context (the Dockerfile expects `requirements.txt` and `app/` at the context root), and mount a persistent disk for both `DATABASE_PATH` and `UPLOAD_DIR`. Set `JWT_SECRET` to a strong secret and set `CORS_ORIGINS` to the exact deployed frontend origin. Deploy the frontend as a static Vite site with build command `npm install && npm run build`, output directory `dist`, and `VITE_API_URL` set to the backend URL. Rebuild the frontend whenever that URL changes.
 
 ## Virtual try-on
 
