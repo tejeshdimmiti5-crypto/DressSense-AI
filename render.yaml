@@ -32,7 +32,6 @@ services:
   - type: web
     name: dresssense-web
     runtime: static
-    plan: free
     branch: feature/dresssense-completion
     rootDir: frontend
     buildCommand: npm ci && npm run build
