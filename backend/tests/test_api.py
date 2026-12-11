@@ -42,6 +42,32 @@ def test_users_cannot_read_or_delete_each_others_items(client):
     assert client.get("/api/wardrobe",headers=second).json()==[]
     assert client.delete(f"/api/wardrobe/{item['id']}",headers=second).status_code==404
 
+
+def test_wardrobe_patch_rejects_null_or_invalid_required_values(client):
+    headers = account(client)
+    item = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "Everyday shirt", "category": "top", "color": "white"},
+    ).json()
+    assert client.patch(
+        f"/api/wardrobe/{item['id']}", headers=headers, json={"color": None}
+    ).status_code == 422
+    assert client.patch(
+        f"/api/wardrobe/{item['id']}", headers=headers, json={"color": ""}
+    ).status_code == 422
+    assert client.patch(
+        f"/api/wardrobe/{item['id']}", headers=headers, json={"season": ""}
+    ).status_code == 422
+
+
+def test_login_rejects_unbounded_credentials(client):
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "person@example.com", "password": "x" * 129},
+    )
+    assert response.status_code == 422
+
 def test_recommendation_and_color_match(client):
     response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
     assert response.status_code==200 and len(response.json()["pieces"])>=2
@@ -57,6 +83,17 @@ def test_upload_and_private_image_access(client):
     assert client.get("/api/uploads/"+filename,headers=owner).status_code==200
     assert client.get("/api/uploads/"+filename,headers=stranger).status_code==404
     assert client.post("/api/uploads",headers=owner,files={"file":("bad.txt",b"no","text/plain")}).status_code==415
+
+
+def test_upload_rejects_files_larger_than_limit(client):
+    headers = account(client, "large-upload@example.com")
+    oversized = b"\\x89PNG\\r\\n\\x1a\\n" + b"x" * (8 * 1024 * 1024)
+    response = client.post(
+        "/api/uploads",
+        headers=headers,
+        files={"file": ("large.png", oversized, "image/png")},
+    )
+    assert response.status_code == 413
 
 def test_try_on_status_explains_provider_requirement(client,monkeypatch):
     monkeypatch.delenv("FAL_KEY",raising=False)
@@ -86,3 +123,171 @@ def test_try_on_daily_quota_blocks_extra_paid_calls(client,monkeypatch):
         con.commit()
     response=client.post("/api/try-on",headers=headers,json={"person_image":"p.png","garment_image":"g.png"})
     assert response.status_code==429
+
+def test_try_on_submission_queues_owned_images(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    monkeypatch.setenv("TRYON_DAILY_LIMIT", "5")
+    headers = account(client)
+    person_name = "person.png"
+    garment_name = "garment.png"
+    api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    image_bytes = b"\\x89PNG\\r\\n\\x1a\\n" + b"test-image"
+    (api.UPLOAD_DIR / person_name).write_bytes(image_bytes)
+    (api.UPLOAD_DIR / garment_name).write_bytes(image_bytes)
+    with api.db() as con:
+        con.execute(
+            "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
+            (person_name, 1),
+        )
+        con.execute(
+            "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
+            (garment_name, 1),
+        )
+        con.commit()
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "request_id": "queued-request-123",
+                "status_url": "https://queue.fal.run/queued-request-123/status",
+                "response_url": "https://queue.fal.run/queued-request-123",
+            }
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, headers, json):
+            assert url == f"{api.FAL_QUEUE}/{api.FAL_MODEL}"
+            assert headers["Authorization"] == "Key test-provider-key"
+            assert json["model_image"].startswith("data:image/png;base64,")
+            assert json["garment_image"].startswith("data:image/png;base64,")
+            assert json["enable_safety_checker"] is True
+            return FakeResponse()
+
+    monkeypatch.setattr(api.httpx, "AsyncClient", lambda **kwargs: FakeAsyncClient())
+    response = client.post(
+        "/api/try-on",
+        headers=headers,
+        json={
+            "person_image": person_name,
+            "garment_image": garment_name,
+            "category": "tops",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["request_id"] == "queued-request-123"
+    assert response.json()["status"] == "IN_QUEUE"
+    with api.db() as con:
+        job = con.execute(
+            "SELECT user_id,status FROM tryon_jobs WHERE request_id=?",
+            ("queued-request-123",),
+        ).fetchone()
+    assert job["user_id"] == 1
+    assert job["status"] == "IN_QUEUE"
+
+
+def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    owner = account(client, "owner@example.com")
+    stranger = account(client, "stranger@example.com")
+    api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    filename = "private-person.png"
+    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"test")
+    with api.db() as con:
+        con.execute(
+            "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
+            (filename, 1),
+        )
+        con.commit()
+    response = client.post(
+        "/api/try-on",
+        headers=stranger,
+        json={"person_image": filename, "garment_image": filename, "category": "tops"},
+    )
+    assert response.status_code == 404
+    # Rejected uploads must release the quota reservation instead of consuming a paid try-on slot.
+    with api.db() as con:
+        remaining = con.execute("SELECT COUNT(*) FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()[0]
+    assert remaining == 0
+
+
+
+def test_try_on_status_rejects_malformed_provider_json(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    headers = account(client)
+    with api.db() as con:
+        con.execute(
+            "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
+            ("malformed-status", 1, "https://queue.fal.run/status", "https://queue.fal.run/result", "IN_QUEUE"),
+        )
+        con.commit()
+
+    class InvalidJsonResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            raise ValueError("not JSON")
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            return InvalidJsonResponse()
+
+    monkeypatch.setattr(api.httpx, "AsyncClient", lambda **kwargs: FakeAsyncClient())
+    response = client.get("/api/try-on/malformed-status", headers=headers)
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Provider returned an invalid job status"
+
+def test_try_on_status_reports_provider_model(client, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "test-provider-key")
+    headers = account(client)
+    response = client.get("/api/try-on/status", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["available"] is True
+    assert response.json()["model"] == "fal-ai/fashn/tryon/v1.6"
+
+
+def test_registration_does_not_create_account_when_jwt_secret_missing(client, monkeypatch):
+    monkeypatch.setattr(api, "JWT_SECRET", "")
+    response = client.post(
+        "/api/auth/register",
+        json={"email": "unconfigured@example.com", "password": "long-test-password"},
+    )
+    assert response.status_code == 503
+    with api.db() as con:
+        count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    assert count == 0
+
+
+def test_wardrobe_rejects_another_users_uploaded_image(client):
+    owner = account(client, "image-owner@example.com")
+    stranger = account(client, "image-stranger@example.com")
+    filename = "owner-private.png"
+    api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"private")
+    with api.db() as con:
+        con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)", (filename, 1))
+        con.commit()
+    payload = {"name": "Private shirt", "category": "top", "color": "white", "image_url": filename}
+    assert client.post("/api/wardrobe", headers=stranger, json=payload).status_code == 422
+    own_item = client.post("/api/wardrobe", headers=stranger, json={**payload, "image_url": ""})
+    assert own_item.status_code == 201
+    assert client.patch(
+        f"/api/wardrobe/{own_item.json()['id']}",
+        headers=stranger,
+        json={"image_url": filename},
+    ).status_code == 422
