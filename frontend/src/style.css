@@ -6,3 +6,5 @@
 .tryon-consent{display:flex;align-items:flex-start;gap:9px;max-width:620px;margin:4px 0 18px;font-size:10px;line-height:1.6;color:#777467;letter-spacing:0;font-weight:400}.tryon-consent input{margin:2px 0 0;accent-color:#786747;flex-shrink:0}
 
 .item-art img,.wardrobe-art img{width:100%;height:100%;object-fit:cover;display:block}.wardrobe-art img{position:absolute;inset:0}.wardrobe-art button{z-index:1}
+
+.language-select{border:1px solid #e6e3d9;background:#fbfaf5;color:#5d5749;padding:7px 9px;font:600 10px "DM Sans";letter-spacing:.5px;outline:none;border-radius:3px;cursor:pointer}.language-select:focus{border-color:#a58d5c}@media(max-width:680px){.language-select{padding:6px 7px;font-size:9px}.top-actions{gap:10px}}
