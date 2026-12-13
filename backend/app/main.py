@@ -123,7 +123,6 @@ def db():
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA busy_timeout = 15000")
         con.row_factory = sqlite3.Row
-        con.is_postgres = False
     try:
         yield con
     finally:
