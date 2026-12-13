@@ -1,0 +1,44 @@
+services:
+  - type: web
+    name: dresssense-api
+    runtime: docker
+    plan: starter
+    region: singapore
+    branch: feature/dresssense-completion
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /health
+    disk:
+      name: dresssense-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_PATH
+        value: /data/dresssense.db
+      - key: UPLOAD_DIR
+        value: /data/uploads
+      - key: JWT_SECRET
+        generateValue: true
+      - key: TRYON_DAILY_LIMIT
+        value: "5"
+      - key: CORS_ORIGINS
+        fromService:
+          type: web
+          name: dresssense-web
+          property: host
+      - key: FAL_KEY
+        sync: false
+
+  - type: web
+    name: dresssense-web
+    runtime: static
+    branch: feature/dresssense-completion
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          type: web
+          name: dresssense-api
+          property: host

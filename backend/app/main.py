@@ -22,12 +22,15 @@ password_hash = PasswordHash.recommended()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 app = FastAPI(title="DressSense AI API", version="1.1.0")
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if x.strip()]
+origins = [origin if origin.startswith(("http://", "https://")) else f"https://{origin}" for origin in origins]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 @contextmanager
 def db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=15)
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 15000")
     con.row_factory = sqlite3.Row
     try: yield con
     finally: con.close()
@@ -58,31 +61,31 @@ class RegisterIn(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=10, max_length=128)
 class LoginIn(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
 class WardrobeIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     category: Literal["top","bottom","dress","shoes","outerwear","accessory"]
     color: str = Field(min_length=1, max_length=40)
-    season: str = "all-season"
-    occasion: str = "casual"
-    image_url: str = ""
+    season: str = Field(default="all-season", min_length=1, max_length=30)
+    occasion: str = Field(default="casual", min_length=1, max_length=40)
+    image_url: str = Field(default="", max_length=100)
 class WardrobePatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     category: Literal["top","bottom","dress","shoes","outerwear","accessory"] | None = None
-    color: str | None = None
-    season: str | None = None
-    occasion: str | None = None
-    image_url: str | None = None
+    color: str | None = Field(default=None, min_length=1, max_length=40)
+    season: str | None = Field(default=None, min_length=1, max_length=30)
+    occasion: str | None = Field(default=None, min_length=1, max_length=40)
+    image_url: str | None = Field(default=None, max_length=100)
 class RecommendationIn(BaseModel):
-    occasion: str = "casual"
-    style: str = "minimal"
-    weather: str = "mild"
+    occasion: str = Field(default="casual", min_length=1, max_length=40)
+    style: str = Field(default="minimal", min_length=1, max_length=40)
+    weather: str = Field(default="mild", min_length=1, max_length=30)
     preferred_colors: list[str] = Field(default_factory=list)
     wardrobe: list[WardrobeIn] = Field(default_factory=list)
 class ColorIn(BaseModel):
-    base_color: str
-    occasion: str = "everyday"
+    base_color: str = Field(min_length=1, max_length=40)
+    occasion: str = Field(default="everyday", min_length=1, max_length=40)
 class TryOnIn(BaseModel):
     person_image: str = Field(min_length=1, max_length=100)
     garment_image: str = Field(min_length=1, max_length=100)
@@ -106,11 +109,26 @@ def current_user(token:str|None=Depends(oauth2_scheme)):
     if not user: raise HTTPException(401,"Account no longer exists")
     return dict(user)
 
+def validate_owned_image(filename: str | None, user_id: int):
+    if not filename:
+        return
+    # Wardrobe records store only server-generated upload filenames, never arbitrary paths.
+    if Path(filename).name != filename or filename in {".", ".."}:
+        raise HTTPException(422, "Choose an image uploaded to your account")
+    with db() as con:
+        owned = con.execute(
+            "SELECT 1 FROM user_uploads WHERE filename=? AND user_id=?",
+            (filename, user_id),
+        ).fetchone()
+    if not owned:
+        raise HTTPException(422, "Choose an image uploaded to your account")
+
 @app.get("/health")
 def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"try_on_configured":bool(os.getenv("FAL_KEY"))}
 
 @app.post("/api/auth/register",status_code=201)
 def register(data:RegisterIn):
+    if not JWT_SECRET: raise HTTPException(503, "Authentication is not configured: set JWT_SECRET")
     email=data.email.strip().lower()
     if "@" not in email or "." not in email.rsplit("@",1)[-1]: raise HTTPException(422,"Enter a valid email address")
     with db() as con:
@@ -135,6 +153,7 @@ def list_wardrobe(user=Depends(current_user)):
 
 @app.post("/api/wardrobe", status_code=201)
 def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
+    validate_owned_image(item.image_url, user["id"])
     with db() as con:
         cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?)",
           (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]));con.commit()
@@ -144,7 +163,12 @@ def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
 @app.patch("/api/wardrobe/{item_id}")
 def update_wardrobe(item_id:int,patch:WardrobePatch,user=Depends(current_user)):
     values=patch.model_dump(exclude_unset=True)
+    for field in ("name", "category", "color", "season", "occasion"):
+        if field in values and values[field] is None:
+            raise HTTPException(422, f"{field} cannot be null")
     if not values: raise HTTPException(400,"No fields supplied")
+    if "image_url" in values:
+        validate_owned_image(values["image_url"], user["id"])
     with db() as con:
         if not con.execute("SELECT id FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone(): raise HTTPException(404,"Item not found")
         assignments=", ".join(f"{k}=?" for k in values)
@@ -179,15 +203,72 @@ def get_upload(filename:str,user=Depends(current_user)):
     return FileResponse(path)
 
 @app.post("/api/recommendations")
-def recommendations(data:RecommendationIn): 
+def recommendations(data:RecommendationIn):
     items=data.wardrobe
-    by={k:[x for x in items if x.category==k] for k in ("top","bottom","dress","shoes","outerwear","accessory")}
-    pieces=[by["dress"][0].name] if by["dress"] else ([by["top"][0].name] if by["top"] else ["A well-fitted top"])+([by["bottom"][0].name] if by["bottom"] else ["neutral trousers or jeans"])
+    weather=data.weather.strip().lower()
+    occasion=data.occasion.strip().lower()
+    style=data.style.strip().lower()
+    colors=[color.strip().lower() for color in data.preferred_colors if color.strip()]
+    if not colors and items:
+        counts={color:sum(1 for item in items if item.color.strip().lower()==color) for color in {item.color.strip().lower() for item in items}}
+        colors=[max(counts,key=counts.get)]
+    anchor=colors[0] if colors else "navy"
+    palette=PALETTES.get(anchor,[])
+
+    style_terms={
+        "minimal":("minimal","plain","solid","basic","neutral","simple"),
+        "smart casual":("shirt","trouser","blazer","loafer","chino","tailored"),
+        "streetwear":("hoodie","sneaker","oversized","graphic","cargo","denim"),
+        "classic":("classic","coat","shirt","trouser","leather","navy","black","white"),
+        "bohemian":("floral","linen","flowy","embroidered","earth","relaxed"),
+        "quiet luxury":("linen","cashmere","wool","tailored","neutral","cream","beige","camel"),
+    }
+    weather_seasons={
+        "warm":{"summer","all-season"},
+        "hot":{"summer","all-season"},
+        "cool":{"winter","all-season"},
+        "cold":{"winter","all-season"},
+        "rainy":{"monsoon","winter","all-season"},
+        "mild":{"all-season","spring","autumn"},
+    }
+    preferred_seasons=weather_seasons.get(weather,{"all-season"})
+
+    def score(item):
+        value=0
+        item_occasion=item.occasion.strip().lower()
+        if item_occasion==occasion:
+            value+=5
+        elif item_occasion in {"casual","everyday","all"}:
+            value+=1
+        item_season=item.season.strip().lower()
+        if item_season in preferred_seasons:
+            value+=3 if item_season!="all-season" else 2
+        item_color=item.color.strip().lower()
+        if item_color in colors:
+            value+=5
+        elif item_color in palette:
+            value+=2
+        searchable=f"{item.name} {item.color} {item.category}".lower()
+        if any(term in searchable for term in style_terms.get(style,())):
+            value+=2
+        return value
+
+    by={category:sorted((item for item in items if item.category==category),key=score,reverse=True)
+        for category in ("top","bottom","dress","shoes","outerwear","accessory")}
+    if by["dress"]:
+        pieces=[by["dress"][0].name]
+    else:
+        pieces=[by["top"][0].name if by["top"] else "A well-fitted top",
+                by["bottom"][0].name if by["bottom"] else "neutral trousers or jeans"]
     pieces.append(by["shoes"][0].name if by["shoes"] else "clean, occasion-appropriate shoes")
-    if data.weather.lower() in ("cold","cool","rainy"): pieces.append(by["outerwear"][0].name if by["outerwear"] else "a weather-appropriate layer")
-    if by["accessory"]: pieces.append(by["accessory"][0].name)
-    anchor=(data.preferred_colors or [items[0].color if items else "navy"])[0].lower()
-    return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,"style":data.style,"weather":data.weather,"pieces":pieces,"styling_tip":f"Build around {anchor}; balance proportions and keep accessories appropriate to the occasion.","disclaimer":"Rule-based styling recommendation. This is not an AI-generated virtual try-on."}
+    if weather in ("cold","cool","rainy"):
+        pieces.append(by["outerwear"][0].name if by["outerwear"] else "a weather-appropriate layer")
+    if by["accessory"]:
+        pieces.append(by["accessory"][0].name)
+    return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,
+            "style":data.style,"weather":data.weather,"pieces":pieces,
+            "styling_tip":f"Build around {anchor}; balance proportions, season and occasion with complementary colours.",
+            "disclaimer":"Rule-based styling recommendation. This is not an AI-generated virtual try-on."}
 
 PALETTES={"black":["white","cream","camel","silver","burgundy"],"white":["navy","denim","olive","black","tan"],"blue":["white","beige","grey","brown","cream"],"navy":["white","camel","light blue","burgundy","grey"],"red":["black","white","denim","cream","navy"],"green":["cream","brown","black","white","tan"],"beige":["white","brown","olive","navy","black"],"pink":["white","grey","navy","cream","denim"],"brown":["cream","blue","white","olive","black"],"grey":["black","white","navy","pink","burgundy"]}
 @app.post("/api/color-match")
@@ -204,40 +285,65 @@ def owned_upload(filename:str,user_id:int):
 
 @app.get("/api/try-on/status")
 def try_on_status(user=Depends(current_user)):
-    configured=bool(os.getenv("FAL_KEY"))
+    configured=bool(os.getenv("FAL_KEY", "").strip())
     return {"available":configured,"provider":"fal.ai FASHN v1.6" if configured else None,"model":FAL_MODEL,"message":"Virtual try-on is ready to submit paid inference jobs." if configured else "Set FAL_KEY on the backend to enable real virtual try-on. Never put this key in the frontend."}
 
 @app.post("/api/try-on",status_code=202)
-async def submit_try_on(payload:TryOnIn,user=Depends(current_user)): 
-    key=os.getenv("FAL_KEY")
+async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
+    key=os.getenv("FAL_KEY", "").strip()
     if not key: raise HTTPException(503,"Virtual try-on is not configured. Add FAL_KEY to the backend environment.")
-    person_name=payload.person_image
-    garment_name=payload.garment_image
-    category=payload.category
     daily_limit=max(1,int(os.getenv("TRYON_DAILY_LIMIT","5")))
+    reservation_id=f"pending-{uuid.uuid4().hex}"
+    # Reserve quota under a write lock so parallel requests cannot exceed the paid-call limit.
     with db() as con:
+        con.execute("BEGIN IMMEDIATE")
         used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
-    if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
-    person_path=owned_upload(person_name,user["id"]); garment_path=owned_upload(garment_name,user["id"])
-    def data_uri(path:Path):
-        suffix=path.suffix.lower()
-        mime={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp"}.get(suffix)
-        if not mime: raise HTTPException(415,"Unsupported stored image type")
-        return f"data:{mime};base64,"+base64.b64encode(path.read_bytes()).decode("ascii")
-    body={"model_image":data_uri(person_path),"garment_image":data_uri(garment_path),"category":category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
+        if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
+        con.execute(
+            "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
+            (reservation_id,user["id"],f"{FAL_QUEUE}/pending",f"{FAL_QUEUE}/pending","SUBMITTING"),
+        )
+        con.commit()
     try:
+        person_path=owned_upload(payload.person_image,user["id"])
+        garment_path=owned_upload(payload.garment_image,user["id"])
+        def data_uri(path:Path):
+            suffix=path.suffix.lower()
+            mime={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp"}.get(suffix)
+            if not mime: raise HTTPException(415,"Unsupported stored image type")
+            return f"data:{mime};base64,"+base64.b64encode(path.read_bytes()).decode("ascii")
+        body={"model_image":data_uri(person_path),"garment_image":data_uri(garment_path),"category":payload.category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
         async with httpx.AsyncClient(timeout=45) as client:
             response=await client.post(f"{FAL_QUEUE}/{FAL_MODEL}",headers={"Authorization":f"Key {key}","Content-Type":"application/json"},json=body)
         if response.status_code>=400: raise HTTPException(502,f"Try-on provider rejected the request ({response.status_code})")
-        data=response.json()
-    except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
-    request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
-    if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)): raise HTTPException(502,"Provider returned an invalid queue response")
-    if any(urlparse(v).scheme != "https" or urlparse(v).hostname != "queue.fal.run" for v in (status_url,response_url)):
-        raise HTTPException(502,"Provider returned an unexpected queue URL")
-    with db() as con:
-        con.execute("INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",(request_id,user["id"],status_url,response_url,"IN_QUEUE"));con.commit()
-    return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
+        try:
+            data=response.json()
+        except ValueError as exc:
+            raise HTTPException(502,"Provider returned an invalid queue response") from exc
+        if not isinstance(data,dict): raise HTTPException(502,"Provider returned an invalid queue response")
+        request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
+        if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)):
+            raise HTTPException(502,"Provider returned an invalid queue response")
+        if any(urlparse(v).scheme!="https" or urlparse(v).hostname!="queue.fal.run" for v in (status_url,response_url)):
+            raise HTTPException(502,"Provider returned an unexpected queue URL")
+        with db() as con:
+            cur=con.execute(
+                "UPDATE tryon_jobs SET request_id=?,status_url=?,response_url=?,status='IN_QUEUE' WHERE request_id=? AND user_id=?",
+                (request_id,status_url,response_url,reservation_id,user["id"]),
+            )
+            con.commit()
+            if not cur.rowcount: raise HTTPException(500,"Could not save the try-on request")
+        return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
+    except httpx.HTTPError as exc:
+        with db() as con:
+            con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
+            con.commit()
+        raise HTTPException(502,"Could not reach the virtual try-on provider") from exc
+    except Exception:
+        with db() as con:
+            con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
+            con.commit()
+        raise
 
 @app.get("/api/try-on/{request_id}")
 async def get_try_on(request_id:str,user=Depends(current_user)):
@@ -252,16 +358,31 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
         async with httpx.AsyncClient(timeout=45) as client:
             status_response=await client.get(job["status_url"],headers=headers)
             if status_response.status_code>=400: raise HTTPException(502,"Could not read try-on job status")
-            status_data=status_response.json(); status=status_data.get("status","UNKNOWN")
+            try:
+                status_data=status_response.json()
+            except ValueError as exc:
+                raise HTTPException(502,"Provider returned an invalid job status") from exc
+            if not isinstance(status_data,dict):
+                raise HTTPException(502,"Provider returned an invalid job status")
+            status=status_data.get("status","UNKNOWN")
+            if not isinstance(status,str):
+                status="UNKNOWN"
             result_data=None
             if status=="COMPLETED":
                 result_response=await client.get(job["response_url"],headers=headers)
                 if result_response.status_code>=400: raise HTTPException(502,"Try-on completed but result retrieval failed")
-                result_data=result_response.json()
+                try:
+                    result_data=result_response.json()
+                except ValueError as exc:
+                    raise HTTPException(502,"Provider returned an invalid try-on result") from exc
+                if not isinstance(result_data,dict):
+                    raise HTTPException(502,"Provider returned an invalid try-on result")
     except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
     images=[]
     if result_data:
         for image in result_data.get("images",[]):
+            if not isinstance(image,dict):
+                continue
             image_url=image.get("url")
             if not image_url: continue
             parsed=urlparse(image_url)
