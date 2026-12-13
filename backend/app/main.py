@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 import httpx
 from pydantic import BaseModel, Field
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).resolve().parents[1] / "dresssense.db")))
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(Path(__file__).resolve().parents[1] / "uploads")))
 JWT_SECRET = os.getenv("JWT_SECRET", "")
@@ -25,35 +26,84 @@ origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,h
 origins = [origin if origin.startswith(("http://", "https://")) else f"https://{origin}" for origin in origins]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
+class PostgresConnection:
+    """Small DB-API adapter so existing parameterized queries work on SQLite and Postgres."""
+    is_postgres = True
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=()):
+        return self.connection.execute(sql.replace("?", "%s"), params)
+
+    def commit(self):
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+
 @contextmanager
 def db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=15)
-    con.execute("PRAGMA foreign_keys = ON")
-    con.execute("PRAGMA busy_timeout = 15000")
-    con.row_factory = sqlite3.Row
-    try: yield con
-    finally: con.close()
+    if DATABASE_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+        connection = psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
+        con = PostgresConnection(connection)
+    else:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(DB_PATH, timeout=15)
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA busy_timeout = 15000")
+        con.row_factory = sqlite3.Row
+        con.is_postgres = False
+    try:
+        yield con
+    finally:
+        con.close()
+
 
 def init_db():
     with db() as con:
-        con.execute("""CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-        con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL,
-            color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
-            occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id INTEGER REFERENCES users(id))""")
-        columns = {r["name"] for r in con.execute("PRAGMA table_info(wardrobe)")}
-        if "user_id" not in columns: con.execute("ALTER TABLE wardrobe ADD COLUMN user_id INTEGER REFERENCES users(id)")
-        con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
-            request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-            status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
-            result_json TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-        con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
-            filename TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        if getattr(con, "is_postgres", False):
+            con.execute("""CREATE TABLE IF NOT EXISTS users(
+                id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
+                id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+                color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
+                occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                user_id BIGINT REFERENCES users(id))""")
+            con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
+                request_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
+                status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
+                result_json TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
+                filename TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_wardrobe_user_id ON wardrobe(user_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_tryon_user_created ON tryon_jobs(user_id, created_at)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_uploads_user_id ON user_uploads(user_id)")
+        else:
+            con.execute("""CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL,
+                color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
+                occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id INTEGER REFERENCES users(id))""")
+            columns = {r["name"] for r in con.execute("PRAGMA table_info(wardrobe)")}
+            if "user_id" not in columns:
+                con.execute("ALTER TABLE wardrobe ADD COLUMN user_id INTEGER REFERENCES users(id)")
+            con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
+                request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+                status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
+                result_json TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
+                filename TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
         con.commit()
 init_db()
 
@@ -133,9 +183,9 @@ def register(data:RegisterIn):
     if "@" not in email or "." not in email.rsplit("@",1)[-1]: raise HTTPException(422,"Enter a valid email address")
     with db() as con:
         try:
-            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?)",(email,password_hash.hash(data.password)));con.commit()
+            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?) RETURNING id",(email,password_hash.hash(data.password)));con.commit()
         except sqlite3.IntegrityError: raise HTTPException(409,"An account with this email already exists")
-    return {"access_token":issue_token(cur.lastrowid),"token_type":"bearer","email":email}
+    return {"access_token":issue_token(cur.fetchone()["id"]),"token_type":"bearer","email":email}
 
 @app.post("/api/auth/login")
 def login(data:LoginIn):
@@ -155,9 +205,11 @@ def list_wardrobe(user=Depends(current_user)):
 def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
     validate_owned_image(item.image_url, user["id"])
     with db() as con:
-        cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?)",
-          (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]));con.commit()
-        row=con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(cur.lastrowid,user["id"])).fetchone()
+        cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?) RETURNING id",
+          (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]))
+        item_id = cur.fetchone()["id"]
+        con.commit()
+        row=con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone()
     return dict(row)
 
 @app.patch("/api/wardrobe/{item_id}")
@@ -296,8 +348,12 @@ async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
     reservation_id=f"pending-{uuid.uuid4().hex}"
     # Reserve quota under a write lock so parallel requests cannot exceed the paid-call limit.
     with db() as con:
-        con.execute("BEGIN IMMEDIATE")
-        used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
+        if getattr(con, "is_postgres", False):
+            con.execute("SELECT pg_advisory_xact_lock(?)", (user["id"],))
+            used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND created_at::date=CURRENT_DATE",(user["id"],)).fetchone()["n"]
+        else:
+            con.execute("BEGIN IMMEDIATE")
+            used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
         if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
         con.execute(
             "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
