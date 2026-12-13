@@ -99,6 +99,65 @@ def test_upload_and_private_image_access(client):
     assert client.post("/api/uploads",headers=owner,files={"file":("bad.txt",b"no","text/plain")}).status_code==415
 
 
+def test_wardrobe_image_uploads_are_cleaned_only_after_last_reference(client):
+    headers = account(client, "cleanup@example.com")
+    png = b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x00" * 16
+    upload = client.post(
+        "/api/uploads",
+        headers=headers,
+        files={"file": ("shared.png", png, "image/png")},
+    )
+    assert upload.status_code == 201
+    filename = upload.json()["filename"]
+    first = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "First shirt", "category": "top", "color": "white", "image_url": filename},
+    ).json()
+    second = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "Second shirt", "category": "top", "color": "cream", "image_url": filename},
+    ).json()
+
+    assert client.delete(f"/api/wardrobe/{first['id']}", headers=headers).status_code == 204
+    assert client.get(f"/api/uploads/{filename}", headers=headers).status_code == 200
+
+    assert client.delete(f"/api/wardrobe/{second['id']}", headers=headers).status_code == 204
+    assert client.get(f"/api/uploads/{filename}", headers=headers).status_code == 404
+    with api.db() as con:
+        assert con.execute("SELECT 1 FROM user_uploads WHERE filename=?", (filename,)).fetchone() is None
+
+
+def test_replacing_wardrobe_image_cleans_old_upload(client):
+    headers = account(client, "replace-image@example.com")
+    png = b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x00" * 16
+    filenames = []
+    for label in ("old", "new"):
+        response = client.post(
+            "/api/uploads",
+            headers=headers,
+            files={"file": (f"{label}.png", png, "image/png")},
+        )
+        assert response.status_code == 201
+        filenames.append(response.json()["filename"])
+    item = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "Everyday shirt", "category": "top", "color": "white", "image_url": filenames[0]},
+    ).json()
+
+    changed = client.patch(
+        f"/api/wardrobe/{item['id']}",
+        headers=headers,
+        json={"image_url": filenames[1]},
+    )
+    assert changed.status_code == 200
+    assert changed.json()["image_url"] == filenames[1]
+    assert client.get(f"/api/uploads/{filenames[0]}", headers=headers).status_code == 404
+    assert client.get(f"/api/uploads/{filenames[1]}", headers=headers).status_code == 200
+
+
 def test_upload_rejects_files_larger_than_limit(client):
     headers = account(client, "large-upload@example.com")
     oversized = b"\\x89PNG\\r\\n\\x1a\\n" + b"x" * (8 * 1024 * 1024)
