@@ -1,15 +1,22 @@
+import os
 import pytest
 from fastapi.testclient import TestClient
 from app import main as api
 
 @pytest.fixture
 def client(tmp_path,monkeypatch):
-    monkeypatch.setattr(api,"DATABASE_URL","")
-    monkeypatch.setattr(api,"DB_PATH",tmp_path/"test.sqlite")
-    monkeypatch.setattr(api,"UPLOAD_DIR",tmp_path/"uploads")
-    monkeypatch.setattr(api,"JWT_SECRET","test-secret-that-is-only-for-tests")
+    test_database_url = os.getenv("TEST_DATABASE_URL", "").strip()
+    monkeypatch.setattr(api, "DATABASE_URL", test_database_url)
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "test.sqlite")
+    monkeypatch.setattr(api, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(api, "JWT_SECRET", "test-secret-that-is-only-for-tests")
     api.init_db()
-    with TestClient(api.app) as c: yield c
+    if test_database_url:
+        with api.db() as con:
+            con.execute("TRUNCATE TABLE tryon_jobs, user_uploads, wardrobe, users RESTART IDENTITY CASCADE")
+            con.commit()
+    with TestClient(api.app) as c:
+        yield c
 
 def account(client,email="person@example.com"):
     response=client.post("/api/auth/register",json={"email":email,"password":"long-test-password"})
@@ -288,7 +295,7 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
     assert response.status_code == 404
     # Rejected uploads must release the quota reservation instead of consuming a paid try-on slot.
     with api.db() as con:
-        remaining = con.execute("SELECT COUNT(*) FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()[0]
+        remaining = con.execute("SELECT COUNT(*) FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()["count"]
     assert remaining == 0
 
 
@@ -342,7 +349,7 @@ def test_registration_does_not_create_account_when_jwt_secret_missing(client, mo
     )
     assert response.status_code == 503
     with api.db() as con:
-        count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        count = con.execute("SELECT COUNT(*) AS count FROM users").fetchone()[0]
     assert count == 0
 
 
