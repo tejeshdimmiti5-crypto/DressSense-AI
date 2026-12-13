@@ -101,7 +101,7 @@ def test_upload_and_private_image_access(client):
 
 def test_wardrobe_image_uploads_are_cleaned_only_after_last_reference(client):
     headers = account(client, "cleanup@example.com")
-    png = b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x00" * 16
+    png = b"\x89PNG\\r\\n\x1a\\n" + b"\x00" * 16
     upload = client.post(
         "/api/uploads",
         headers=headers,
@@ -131,7 +131,7 @@ def test_wardrobe_image_uploads_are_cleaned_only_after_last_reference(client):
 
 def test_replacing_wardrobe_image_cleans_old_upload(client):
     headers = account(client, "replace-image@example.com")
-    png = b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x00" * 16
+    png = b"\x89PNG\\r\\n\x1a\\n" + b"\x00" * 16
     filenames = []
     for label in ("old", "new"):
         response = client.post(
@@ -160,7 +160,7 @@ def test_replacing_wardrobe_image_cleans_old_upload(client):
 
 def test_upload_rejects_files_larger_than_limit(client):
     headers = account(client, "large-upload@example.com")
-    oversized = b"\\x89PNG\\r\\n\\x1a\\n" + b"x" * (8 * 1024 * 1024)
+    oversized = b"\x89PNG\\r\\n\x1a\\n" + b"x" * (8 * 1024 * 1024)
     response = client.post(
         "/api/uploads",
         headers=headers,
@@ -204,7 +204,7 @@ def test_try_on_submission_queues_owned_images(client, monkeypatch):
     person_name = "person.png"
     garment_name = "garment.png"
     api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    image_bytes = b"\\x89PNG\\r\\n\\x1a\\n" + b"test-image"
+    image_bytes = b"\x89PNG\\r\\n\x1a\\n" + b"test-image"
     (api.UPLOAD_DIR / person_name).write_bytes(image_bytes)
     (api.UPLOAD_DIR / garment_name).write_bytes(image_bytes)
     with api.db() as con:
@@ -273,7 +273,7 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
     stranger = account(client, "stranger@example.com")
     api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     filename = "private-person.png"
-    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"test")
+    (api.UPLOAD_DIR / filename).write_bytes(b"\x89PNG\\r\\n\x1a\\n" + b"test")
     with api.db() as con:
         con.execute(
             "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
@@ -351,7 +351,7 @@ def test_wardrobe_rejects_another_users_uploaded_image(client):
     stranger = account(client, "image-stranger@example.com")
     filename = "owner-private.png"
     api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"private")
+    (api.UPLOAD_DIR / filename).write_bytes(b"\x89PNG\\r\\n\x1a\\n" + b"private")
     with api.db() as con:
         con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)", (filename, 1))
         con.commit()
