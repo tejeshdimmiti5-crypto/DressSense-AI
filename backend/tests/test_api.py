@@ -295,7 +295,7 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
     assert response.status_code == 404
     # Rejected uploads must release the quota reservation instead of consuming a paid try-on slot.
     with api.db() as con:
-        remaining = con.execute("SELECT COUNT(*) FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()["count"]
+        remaining = con.execute("SELECT COUNT(*) AS count FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()["count"]
     assert remaining == 0
 
 
@@ -349,7 +349,7 @@ def test_registration_does_not_create_account_when_jwt_secret_missing(client, mo
     )
     assert response.status_code == 503
     with api.db() as con:
-        count = con.execute("SELECT COUNT(*) AS count FROM users").fetchone()[0]
+        count = con.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
     assert count == 0
 
 
