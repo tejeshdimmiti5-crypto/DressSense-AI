@@ -69,9 +69,16 @@ def test_login_rejects_unbounded_credentials(client):
     )
     assert response.status_code == 422
 
-def test_recommendation_and_color_match(client):
-    response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
-    assert response.status_code==200 and len(response.json()["pieces"])>=2
+def test_recommendation_requires_a_complete_real_wardrobe(client):
+    empty=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
+    assert empty.status_code==422
+    incomplete=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"}]})
+    assert incomplete.status_code==422
+    no_shoes=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"}]})
+    assert no_shoes.status_code==422
+    complete=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"},{"name":"White sneakers","category":"shoes","color":"white"}]})
+    assert complete.status_code==200
+    assert complete.json()["pieces"]==["White shirt","Blue jeans","White sneakers"]
     assert "navy" in client.post("/api/color-match",json={"base_color":"white"}).json()["matches"]
 
 def test_upload_and_private_image_access(client):
