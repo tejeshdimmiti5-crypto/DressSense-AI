@@ -42,11 +42,11 @@ The backend Docker context is `backend/`, Dockerfile is `backend/Dockerfile`, an
 | `DATABASE_URL` | Neon PostgreSQL connection string (private backend secret) |
 | `DATABASE_PATH` | `/tmp/dresssense.db` (SQLite fallback only) |
 | `UPLOAD_DIR` | `/tmp/dresssense-uploads` (local fallback only) |
-| `S3_ENDPOINT_URL` | Private S3-compatible endpoint, e.g. Cloudflare R2 endpoint |
-| `S3_BUCKET` | Private bucket name |
-| `S3_ACCESS_KEY_ID` | Bucket access key (private) |
-| `S3_SECRET_ACCESS_KEY` | Bucket secret (private) |
-| `S3_REGION` | `auto` for Cloudflare R2, or provider region |
+| `S3_ENDPOINT_URL` | Set manually in the backend dashboard: private S3-compatible endpoint |
+| `S3_BUCKET` | Set manually: private bucket name |
+| `S3_ACCESS_KEY_ID` | Set manually: bucket access key |
+| `S3_SECRET_ACCESS_KEY` | Set manually: bucket secret |
+| `S3_REGION` | Optional; defaults to `auto` for Cloudflare R2 |
 | `JWT_SECRET` | Generate a unique secret in the hosting dashboard |
 | `TRYON_DAILY_LIMIT` | `5` |
 | `CORS_ORIGINS` | Exact deployed frontend origin |
