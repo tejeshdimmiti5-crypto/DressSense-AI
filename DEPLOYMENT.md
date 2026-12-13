@@ -16,7 +16,7 @@ This configuration is for a portfolio/demo deployment, not durable production us
 
 - The backend uses `/tmp/dresssense.db` and `/tmp/dresssense-uploads`. Render Free has no persistent disk; data and uploaded photos can disappear when the instance restarts or spins down.
 - The free backend can spin down after inactivity, so the first request may be slow.
-- The application currently uses SQLite directly. The Neon Postgres project prepared for this project is **not yet wired into the backend**. Do not assume Neon is storing accounts or wardrobe data until the database adapter migration is completed and verified.
+- The backend supports PostgreSQL through `DATABASE_URL` and retains SQLite as a local fallback. Configure the Neon connection string privately as the backend's `DATABASE_URL` before applying the Blueprint.
 - Virtual try-on calls fal.ai FASHN v1.6 paid inference. Free hosting does not make provider inference free. Keep `FAL_KEY` unset unless you intentionally choose to pay for those calls.
 - Do not use this temporary demo deployment for real personal photos or important wardrobe data.
 
@@ -54,11 +54,11 @@ The backend Docker context is `backend/`, Dockerfile is `backend/Dockerfile`, an
 
 ## Durable production deployment — not yet ready
 
-A durable no-cost architecture is being prepared using an external Postgres database and object storage. A Neon Free project named `dresssense-ai` has been created in the Singapore region. However, the current backend still uses direct SQLite calls and local file storage; the Postgres adapter and durable image-storage integration are not implemented yet.
+A durable no-cost architecture is being prepared using an external Postgres database and object storage. A Neon Free project named `dresssense-ai` has been created in the Singapore region. The backend now supports PostgreSQL via `DATABASE_URL`, but image files still use local storage until the S3-compatible object-storage integration is completed.
 
 Before calling the project production-ready, complete and verify:
 
-1. Migrate backend persistence from SQLite to Neon Postgres, including user, wardrobe, upload metadata and try-on jobs.
+1. Configure Neon’s connection string privately as the backend `DATABASE_URL`, then verify PostgreSQL startup and CRUD against the deployed service.
 2. Move uploaded and generated images to durable object storage (or another persistence layer) and verify account-scoped access.
 3. Add safe connection pooling, migrations, backup/restore guidance and storage quotas.
 4. Deploy the free backend and frontend only after the persistence migration passes CI.
