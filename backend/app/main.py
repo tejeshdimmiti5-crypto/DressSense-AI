@@ -240,6 +240,27 @@ def validate_owned_image(filename: str | None, user_id: int):
     if not owned:
         raise HTTPException(422, "Choose an image uploaded to your account")
 
+
+def cleanup_unreferenced_upload(filename: str | None, user_id: int) -> None:
+    """Remove an account-owned upload once no wardrobe item references it."""
+    if not filename:
+        return
+    with db() as con:
+        referenced = con.execute(
+            "SELECT 1 FROM wardrobe WHERE user_id=? AND image_url=? LIMIT 1",
+            (user_id, filename),
+        ).fetchone()
+        if referenced:
+            return
+        cur = con.execute(
+            "DELETE FROM user_uploads WHERE user_id=? AND filename=?",
+            (user_id, filename),
+        )
+        con.commit()
+    if cur.rowcount:
+        remove_upload(filename)
+
+
 @app.get("/health")
 def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"database":"postgres" if DATABASE_URL else "sqlite","object_storage_configured":object_storage_configured(),"try_on_configured":bool(os.getenv("FAL_KEY"))}
 
@@ -291,16 +312,43 @@ def update_wardrobe(item_id:int,patch:WardrobePatch,user=Depends(current_user)):
     if "image_url" in values:
         validate_owned_image(values["image_url"], user["id"])
     with db() as con:
-        if not con.execute("SELECT id FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone(): raise HTTPException(404,"Item not found")
-        assignments=", ".join(f"{k}=?" for k in values)
-        con.execute(f"UPDATE wardrobe SET {assignments} WHERE id=? AND user_id=?",(*values.values(),item_id,user["id"]));con.commit()
-        return dict(con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone())
+        existing = con.execute(
+            "SELECT image_url FROM wardrobe WHERE id=? AND user_id=?",
+            (item_id, user["id"]),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Item not found")
+        old_image = existing["image_url"]
+        assignments = ", ".join(f"{k}=?" for k in values)
+        con.execute(
+            f"UPDATE wardrobe SET {assignments} WHERE id=? AND user_id=?",
+            (*values.values(), item_id, user["id"]),
+        )
+        con.commit()
+        updated = dict(con.execute(
+            "SELECT * FROM wardrobe WHERE id=? AND user_id=?",
+            (item_id, user["id"]),
+        ).fetchone())
+    if "image_url" in values and values["image_url"] != old_image:
+        cleanup_unreferenced_upload(old_image, user["id"])
+    return updated
 
 @app.delete("/api/wardrobe/{item_id}",status_code=204)
 def delete_wardrobe(item_id:int,user=Depends(current_user)):
     with db() as con:
-        cur=con.execute("DELETE FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"]));con.commit()
-        if not cur.rowcount: raise HTTPException(404,"Item not found")
+        existing = con.execute(
+            "SELECT image_url FROM wardrobe WHERE id=? AND user_id=?",
+            (item_id, user["id"]),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Item not found")
+        cur = con.execute(
+            "DELETE FROM wardrobe WHERE id=? AND user_id=?",
+            (item_id, user["id"]),
+        )
+        con.commit()
+    if cur.rowcount:
+        cleanup_unreferenced_upload(existing["image_url"], user["id"])
 
 @app.post("/api/uploads",status_code=201)
 async def upload_image(file:UploadFile=File(...),user=Depends(current_user)):
