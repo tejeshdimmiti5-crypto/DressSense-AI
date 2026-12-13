@@ -28,7 +28,10 @@ app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True
 
 def object_storage_configured() -> bool:
     required = ("S3_ENDPOINT_URL", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
-    return all(os.getenv(key, "").strip() for key in required)
+    present = [bool(os.getenv(key, "").strip()) for key in required]
+    if any(present) and not all(present):
+        raise RuntimeError("S3 object storage is partially configured; set all four required S3_* values.")
+    return all(present)
 
 
 def object_storage_client():
@@ -51,7 +54,6 @@ def store_upload(filename: str, data: bytes, content_type: str) -> None:
             Key=f"uploads/{filename}",
             Body=data,
             ContentType=content_type,
-            ServerSideEncryption="AES256",
         )
         return
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
