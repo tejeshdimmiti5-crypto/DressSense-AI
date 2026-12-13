@@ -336,6 +336,13 @@ def get_upload(filename:str,user=Depends(current_user)):
 @app.post("/api/recommendations")
 def recommendations(data:RecommendationIn):
     items=data.wardrobe
+    if not items:
+        raise HTTPException(422, "Add wardrobe items before generating an outfit")
+    categories={item.category for item in items}
+    if "dress" not in categories and not {"top", "bottom"}.issubset(categories):
+        raise HTTPException(422, "Add a dress, or add both a top and bottom, before generating an outfit")
+    if "shoes" not in categories:
+        raise HTTPException(422, "Add shoes to your wardrobe before generating a complete outfit")
     weather=data.weather.strip().lower()
     occasion=data.occasion.strip().lower()
     style=data.style.strip().lower()
@@ -389,11 +396,10 @@ def recommendations(data:RecommendationIn):
     if by["dress"]:
         pieces=[by["dress"][0].name]
     else:
-        pieces=[by["top"][0].name if by["top"] else "A well-fitted top",
-                by["bottom"][0].name if by["bottom"] else "neutral trousers or jeans"]
-    pieces.append(by["shoes"][0].name if by["shoes"] else "clean, occasion-appropriate shoes")
-    if weather in ("cold","cool","rainy"):
-        pieces.append(by["outerwear"][0].name if by["outerwear"] else "a weather-appropriate layer")
+        pieces=[by["top"][0].name, by["bottom"][0].name]
+    pieces.append(by["shoes"][0].name)
+    if weather in ("cold","cool","rainy") and by["outerwear"]:
+        pieces.append(by["outerwear"][0].name)
     if by["accessory"]:
         pieces.append(by["accessory"][0].name)
     return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,
