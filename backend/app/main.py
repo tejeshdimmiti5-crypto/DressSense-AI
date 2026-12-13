@@ -203,15 +203,72 @@ def get_upload(filename:str,user=Depends(current_user)):
     return FileResponse(path)
 
 @app.post("/api/recommendations")
-def recommendations(data:RecommendationIn): 
+def recommendations(data:RecommendationIn):
     items=data.wardrobe
-    by={k:[x for x in items if x.category==k] for k in ("top","bottom","dress","shoes","outerwear","accessory")}
-    pieces=[by["dress"][0].name] if by["dress"] else ([by["top"][0].name] if by["top"] else ["A well-fitted top"])+([by["bottom"][0].name] if by["bottom"] else ["neutral trousers or jeans"])
+    weather=data.weather.strip().lower()
+    occasion=data.occasion.strip().lower()
+    style=data.style.strip().lower()
+    colors=[color.strip().lower() for color in data.preferred_colors if color.strip()]
+    if not colors and items:
+        counts={color:sum(1 for item in items if item.color.strip().lower()==color) for color in {item.color.strip().lower() for item in items}}
+        colors=[max(counts,key=counts.get)]
+    anchor=colors[0] if colors else "navy"
+    palette=PALETTES.get(anchor,[])
+
+    style_terms={
+        "minimal":("minimal","plain","solid","basic","neutral","simple"),
+        "smart casual":("shirt","trouser","blazer","loafer","chino","tailored"),
+        "streetwear":("hoodie","sneaker","oversized","graphic","cargo","denim"),
+        "classic":("classic","coat","shirt","trouser","leather","navy","black","white"),
+        "bohemian":("floral","linen","flowy","embroidered","earth","relaxed"),
+        "quiet luxury":("linen","cashmere","wool","tailored","neutral","cream","beige","camel"),
+    }
+    weather_seasons={
+        "warm":{"summer","all-season"},
+        "hot":{"summer","all-season"},
+        "cool":{"winter","all-season"},
+        "cold":{"winter","all-season"},
+        "rainy":{"monsoon","winter","all-season"},
+        "mild":{"all-season","spring","autumn"},
+    }
+    preferred_seasons=weather_seasons.get(weather,{"all-season"})
+
+    def score(item):
+        value=0
+        item_occasion=item.occasion.strip().lower()
+        if item_occasion==occasion:
+            value+=5
+        elif item_occasion in {"casual","everyday","all"}:
+            value+=1
+        item_season=item.season.strip().lower()
+        if item_season in preferred_seasons:
+            value+=3 if item_season!="all-season" else 2
+        item_color=item.color.strip().lower()
+        if item_color in colors:
+            value+=5
+        elif item_color in palette:
+            value+=2
+        searchable=f"{item.name} {item.color} {item.category}".lower()
+        if any(term in searchable for term in style_terms.get(style,())):
+            value+=2
+        return value
+
+    by={category:sorted((item for item in items if item.category==category),key=score,reverse=True)
+        for category in ("top","bottom","dress","shoes","outerwear","accessory")}
+    if by["dress"]:
+        pieces=[by["dress"][0].name]
+    else:
+        pieces=[by["top"][0].name if by["top"] else "A well-fitted top",
+                by["bottom"][0].name if by["bottom"] else "neutral trousers or jeans"]
     pieces.append(by["shoes"][0].name if by["shoes"] else "clean, occasion-appropriate shoes")
-    if data.weather.lower() in ("cold","cool","rainy"): pieces.append(by["outerwear"][0].name if by["outerwear"] else "a weather-appropriate layer")
-    if by["accessory"]: pieces.append(by["accessory"][0].name)
-    anchor=(data.preferred_colors or [items[0].color if items else "navy"])[0].lower()
-    return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,"style":data.style,"weather":data.weather,"pieces":pieces,"styling_tip":f"Build around {anchor}; balance proportions and keep accessories appropriate to the occasion.","disclaimer":"Rule-based styling recommendation. This is not an AI-generated virtual try-on."}
+    if weather in ("cold","cool","rainy"):
+        pieces.append(by["outerwear"][0].name if by["outerwear"] else "a weather-appropriate layer")
+    if by["accessory"]:
+        pieces.append(by["accessory"][0].name)
+    return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,
+            "style":data.style,"weather":data.weather,"pieces":pieces,
+            "styling_tip":f"Build around {anchor}; balance proportions, season and occasion with complementary colours.",
+            "disclaimer":"Rule-based styling recommendation. This is not an AI-generated virtual try-on."}
 
 PALETTES={"black":["white","cream","camel","silver","burgundy"],"white":["navy","denim","olive","black","tan"],"blue":["white","beige","grey","brown","cream"],"navy":["white","camel","light blue","burgundy","grey"],"red":["black","white","denim","cream","navy"],"green":["cream","brown","black","white","tan"],"beige":["white","brown","olive","navy","black"],"pink":["white","grey","navy","cream","denim"],"brown":["cream","blue","white","olive","black"],"grey":["black","white","navy","pink","burgundy"]}
 @app.post("/api/color-match")
