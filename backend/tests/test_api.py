@@ -70,9 +70,24 @@ def test_login_rejects_unbounded_credentials(client):
     assert response.status_code == 422
 
 def test_recommendation_and_color_match(client):
-    response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
-    assert response.status_code==200 and len(response.json()["pieces"])>=2
+    wardrobe = [
+        {"name":"White shirt","category":"top","color":"white"},
+        {"name":"Navy trousers","category":"bottom","color":"navy"},
+        {"name":"Black shoes","category":"shoes","color":"black"},
+    ]
+    response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":wardrobe})
+    assert response.status_code==200 and response.json()["pieces"]==["White shirt","Navy trousers","Black shoes"]
     assert "navy" in client.post("/api/color-match",json={"base_color":"white"}).json()["matches"]
+
+def test_recommendation_rejects_empty_or_incomplete_wardrobe(client):
+    assert client.post("/api/recommendations",json={}).status_code==422
+    incomplete = [
+        {"name":"White shirt","category":"top","color":"white"},
+        {"name":"Black shoes","category":"shoes","color":"black"},
+    ]
+    response=client.post("/api/recommendations",json={"wardrobe":incomplete})
+    assert response.status_code==422
+    assert "complete outfit" in response.json()["detail"]
 
 def test_upload_and_private_image_access(client):
     owner=account(client,"owner@example.com")
