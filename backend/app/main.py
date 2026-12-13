@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from typing import Literal
 import jwt
+import psycopg
 from pwdlib import PasswordHash
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
 from fastapi.security import OAuth2PasswordBearer
