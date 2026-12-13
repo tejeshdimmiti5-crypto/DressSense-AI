@@ -24,8 +24,6 @@ services:
           type: web
           name: dresssense-web
           property: host
-      - key: FAL_KEY
-        sync: false
 
   - type: web
     name: dresssense-web
