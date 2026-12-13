@@ -79,6 +79,12 @@ def test_recommendation_requires_a_complete_real_wardrobe(client):
     complete=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"},{"name":"White sneakers","category":"shoes","color":"white"}]})
     assert complete.status_code==200
     assert complete.json()["pieces"]==["White shirt","Blue jeans","White sneakers"]
+    dress=client.post("/api/recommendations",json={"occasion":"party","style":"classic","weather":"mild","wardrobe":[{"name":"Black dress","category":"dress","color":"black"},{"name":"Black heels","category":"shoes","color":"black"}]})
+    assert dress.status_code==200
+    assert dress.json()["pieces"]==["Black dress","Black heels"]
+    rainy=client.post("/api/recommendations",json={"occasion":"college","style":"minimal","weather":"rainy","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"},{"name":"White sneakers","category":"shoes","color":"white"}]})
+    assert rainy.status_code==200
+    assert rainy.json()["pieces"]==["White shirt","Blue jeans","White sneakers"]
     assert "navy" in client.post("/api/color-match",json={"base_color":"white"}).json()["matches"]
 
 def test_upload_and_private_image_access(client):
