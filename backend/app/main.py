@@ -250,9 +250,11 @@ def register(data:RegisterIn):
     if "@" not in email or "." not in email.rsplit("@",1)[-1]: raise HTTPException(422,"Enter a valid email address")
     with db() as con:
         try:
-            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?) RETURNING id",(email,password_hash.hash(data.password)));con.commit()
+            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?) RETURNING id",(email,password_hash.hash(data.password)))
+            user_id = cur.fetchone()["id"]
+            con.commit()
         except (sqlite3.IntegrityError, psycopg.errors.UniqueViolation): raise HTTPException(409,"An account with this email already exists")
-    return {"access_token":issue_token(cur.fetchone()["id"]),"token_type":"bearer","email":email}
+    return {"access_token":issue_token(user_id),"token_type":"bearer","email":email}
 
 @app.post("/api/auth/login")
 def login(data:LoginIn):
