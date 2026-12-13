@@ -291,3 +291,32 @@ def test_wardrobe_rejects_another_users_uploaded_image(client):
         headers=stranger,
         json={"image_url": filename},
     ).status_code == 422
+
+def test_recommendations_rank_items_for_occasion_weather_style_and_color(client):
+    response = client.post(
+        "/api/recommendations",
+        json={
+            "occasion": "office",
+            "style": "smart casual",
+            "weather": "rainy",
+            "preferred_colors": ["navy"],
+            "wardrobe": [
+                {"name": "White casual shirt", "category": "top", "color": "white", "season": "all-season", "occasion": "casual"},
+                {"name": "Navy tailored shirt", "category": "top", "color": "navy", "season": "winter", "occasion": "office"},
+                {"name": "Blue denim jeans", "category": "bottom", "color": "blue", "season": "all-season", "occasion": "casual"},
+                {"name": "Navy tailored trousers", "category": "bottom", "color": "navy", "season": "winter", "occasion": "office"},
+                {"name": "White casual sneakers", "category": "shoes", "color": "white", "season": "all-season", "occasion": "casual"},
+                {"name": "Black leather loafers", "category": "shoes", "color": "black", "season": "winter", "occasion": "office"},
+                {"name": "Black casual jacket", "category": "outerwear", "color": "black", "season": "all-season", "occasion": "office"},
+                {"name": "Navy monsoon raincoat", "category": "outerwear", "color": "navy", "season": "monsoon", "occasion": "office"},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["pieces"] == [
+        "Navy tailored shirt",
+        "Navy tailored trousers",
+        "Black leather loafers",
+        "Navy monsoon raincoat",
+    ]
+
