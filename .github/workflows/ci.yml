@@ -20,6 +20,22 @@ jobs:
   backend:
     name: Backend tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dresssense
+          POSTGRES_PASSWORD: test-password
+          POSTGRES_DB: dresssense
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dresssense -d dresssense"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://dresssense:test-password@localhost:5432/dresssense
     defaults:
       run:
         working-directory: backend

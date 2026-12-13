@@ -1,93 +1,79 @@
-# Production deployment guide
+# DressSense AI — deployment guide
 
-DressSense AI has two independently deployed parts: a FastAPI API and a Vite static frontend. The backend stores SQLite data and uploaded images on disk, so production must use persistent storage.
+## Free demo deployment (no paid Render resources)
 
-## 1. Render Blueprint (prepared, not deployed)
+The repository includes a Render Blueprint for a free demo deployment:
 
-The root-level `render.yaml` defines:
+- `dresssense-api`: Render Free Docker web service in Singapore.
+- `dresssense-web`: Render static site built from `frontend/`.
+- The frontend API URL and backend CORS origin are wired from the two service hosts.
+- A generated `JWT_SECRET` is configured by Render.
+- `FAL_KEY` is optional and must be added privately to the backend only.
 
-- `dresssense-api`: Docker web service, Starter plan, Singapore region.
-- A 1 GB persistent disk mounted at `/data`.
-- SQLite database at `/data/dresssense.db`.
-- Private uploads at `/data/uploads`.
-- A generated `JWT_SECRET`.
-- `dresssense-web`: static Vite frontend.
-- Frontend API URL and backend CORS origin wired from the two Render service hosts.
+### Important free-tier limitations
 
-The Blueprint is configured to read branch `feature/dresssense-completion`; automatic sync is disabled. It has not created any services yet. Render requires billing information before it will plan/apply the paid Starter backend service. Review the exact current charge in the Render Dashboard before approving a sync. Do not approve unless you intend to create the paid backend and persistent disk.
+This configuration is for a portfolio/demo deployment, not durable production use:
 
-Blueprint dashboard: https://dashboard.render.com/blueprint/exs-dcdcerrl550s73d058bg
+- Configure Neon using `DATABASE_URL` for durable relational data. Without it, the backend falls back to `/tmp/dresssense.db`.
+- Configure an S3-compatible private bucket (for example Cloudflare R2) using the `S3_*` settings below for durable images. Without those settings, the backend falls back to `/tmp/dresssense-uploads`, which can disappear when the instance restarts or spins down.
+- The free backend can spin down after inactivity, so the first request may be slow.
+- The backend supports PostgreSQL through `DATABASE_URL` and retains SQLite as a local fallback. Configure the Neon connection string privately as the backend's `DATABASE_URL` before applying the Blueprint.
+- Virtual try-on calls fal.ai FASHN v1.6 paid inference. Free hosting does not make provider inference free. Keep `FAL_KEY` unset unless you intentionally choose to pay for those calls.
+- Do not use this temporary demo deployment for real personal photos or important wardrobe data.
 
-The Blueprint deliberately leaves `FAL_KEY` unsynced. Add it privately to the backend service after deployment if you want to enable paid virtual try-on. Never put it in a frontend variable.
+Render's published free service allowance is 750 instance hours per workspace/month; free services spin down after 15 idle minutes. See [Render's free FastAPI hosting details](https://render.com/hosting/fastapi).
 
-## 2. Manual backend deployment (alternative to the Blueprint)
+## Apply the free demo Blueprint
 
-If creating the backend manually, use these settings:
+1. Open the [DressSense AI Blueprint](https://dashboard.render.com/blueprint/exs-dcdcerrl550s73d058bg).
+2. Review the plan. Confirm that both services use the Free/static offerings and that no paid disk or paid compute is included.
+3. Apply only if the plan shows no paid resources.
+4. After the services are created, copy the public frontend and backend URLs.
+5. Open the backend `/health` endpoint and confirm `status: ok`.
+6. Open the frontend and test registration, login, wardrobe CRUD, recommendations and color matching.
+7. Test data persistence only as a demo limitation: restart/spin-down may erase SQLite and uploaded files.
 
-- Runtime: Docker
-- Root directory / Docker build context: `backend`
-- Dockerfile path relative to that root: `Dockerfile`
-- Health check path: `/health`
-- Persistent disk mount path: `/data` (at least 1 GB)
+## Backend configuration
 
-Set the following environment variables:
+The backend Docker context is `backend/`, Dockerfile is `backend/Dockerfile`, and health check is `/health`.
 
-| Variable | Value |
+| Variable | Demo value |
 |---|---|
-| `DATABASE_PATH` | `/data/dresssense.db` |
-| `UPLOAD_DIR` | `/data/uploads` |
-| `JWT_SECRET` | Generate a unique, long random secret in the hosting dashboard |
-| `TOKEN_MINUTES` | `720` (or your chosen session lifetime) |
+| `DATABASE_URL` | Neon PostgreSQL connection string (private backend secret) |
+| `DATABASE_PATH` | `/tmp/dresssense.db` (SQLite fallback only) |
+| `UPLOAD_DIR` | `/tmp/dresssense-uploads` (local fallback only) |
+| `S3_ENDPOINT_URL` | Set manually in the backend dashboard: private S3-compatible endpoint |
+| `S3_BUCKET` | Set manually: private bucket name |
+| `S3_ACCESS_KEY_ID` | Set manually: bucket access key |
+| `S3_SECRET_ACCESS_KEY` | Set manually: bucket secret |
+| `S3_REGION` | Optional; defaults to `auto` for Cloudflare R2 |
+| `JWT_SECRET` | Generate a unique secret in the hosting dashboard |
 | `TRYON_DAILY_LIMIT` | `5` |
 | `CORS_ORIGINS` | Exact deployed frontend origin |
-| `FAL_KEY` | Optional; add privately only when enabling paid try-on |
+| `FAL_KEY` | Optional; backend only, paid provider usage |
 
-Do not use an ephemeral filesystem for the database or uploads. Back up the persistent disk regularly. Never commit production secrets to Git.
+### Private object-storage setup
 
-## 3. Manual frontend deployment (alternative to the Blueprint)
+Create a private S3-compatible bucket in your storage provider's dashboard, generate a bucket-scoped access key with only the required object read/write permissions, and enter the five `S3_*` values in the backend service's environment settings. Never put these values in the frontend or commit them to Git. The API proxies image downloads through account-authenticated routes; the bucket itself should not be public.
 
-Create a static site from the same repository:
+## Frontend configuration
 
 - Root directory: `frontend`
 - Build command: `npm ci && npm run build`
 - Publish directory: `dist`
-- Build environment variable: `VITE_API_URL` = the public backend URL
+- `VITE_API_URL`: the public HTTPS backend URL
 
-The frontend normalizes a host-only value to HTTPS, but using the complete HTTPS URL is recommended. Rebuild the frontend whenever the backend URL changes.
+## Durable production deployment — not yet ready
 
-## 4. Enable virtual try-on
+A durable no-cost architecture is being prepared using an external Postgres database and object storage. A Neon Free project named `dresssense-ai` has been created in the Singapore region. The backend supports PostgreSQL via `DATABASE_URL` and private S3-compatible object storage via `S3_*` environment variables. The Neon schema has been initialized. An actual object-storage bucket and credentials still need to be configured in the provider dashboard.
 
-Virtual try-on uses the paid fal.ai FASHN v1.6 queue API. Add `FAL_KEY` only to the backend service environment. Never create a `VITE_FAL_KEY` variable or expose the provider key to the browser.
+Before calling the project production-ready, complete and verify:
 
-The authenticated `GET /api/try-on/status` endpoint reports whether the provider is configured. Without `FAL_KEY`, accounts, wardrobe management, recommendations, and colour matching remain available, while image generation stays disabled.
+1. Configure Neon’s connection string privately as the backend `DATABASE_URL`, then verify PostgreSQL startup and CRUD against the deployed service.
+2. Create a private S3-compatible bucket, configure the `S3_*` environment variables, and verify account-scoped upload/download.
+3. Add safe connection pooling, migrations, backup/restore guidance and storage quotas.
+4. Deploy the free backend and frontend only after the persistence migration passes CI.
+5. Configure `FAL_KEY` privately only if paid try-on generation is desired.
+6. Run live end-to-end tests for registration, login, isolation between accounts, upload/download, wardrobe CRUD, recommendations, color matching and (if enabled) a real try-on job.
 
-Before enabling public access, review fal.ai pricing and image retention/privacy terms. The app asks users for consent before sending photos to the provider and applies a per-account daily generation quota.
-
-## 5. Production smoke-test checklist
-
-After the services are deployed:
-
-1. Open backend `/health` and confirm `status: ok`.
-2. Register a new account and sign in.
-3. Add, edit, search, and delete a wardrobe item.
-4. Confirm a second account cannot access the first account's wardrobe records or uploaded images.
-5. Generate an outfit recommendation and a colour palette.
-6. Confirm the frontend reports the API as connected.
-7. When `FAL_KEY` is configured, confirm try-on reports provider readiness.
-8. Submit one test try-on using images you have permission to process; confirm the job completes and the private result can be loaded.
-
-CI does not replace these live checks. No production smoke test can be reported as passed until the services are deployed and tested.
-
-## 6. Remaining production work
-
-The current implementation is suitable for a controlled demo, not an unrestricted public launch. Before opening registration broadly:
-
-- Add email verification and password-reset delivery.
-- Add edge/API rate limiting and monitoring.
-- Configure backups and test restoration.
-- Consider managed PostgreSQL and shared object storage before running multiple backend instances.
-- Review provider privacy/retention terms and obtain clear user consent.
-- Configure a custom domain and verify HTTPS.
-- Run the full live smoke-test checklist above.
-
-AI try-on is a visual approximation, not a guarantee of size, fit, or fabric behaviour.
+The Neon project and schema are provisioned; set its connection string privately as `DATABASE_URL` to connect the deployed backend. No object-storage bucket has been created from this workspace, and no paid Render resources have been created.

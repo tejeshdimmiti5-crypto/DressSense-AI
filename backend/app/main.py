@@ -5,14 +5,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 from typing import Literal
 import jwt
+import psycopg
 from pwdlib import PasswordHash
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 import httpx
 from pydantic import BaseModel, Field
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(Path(__file__).resolve().parents[1] / "dresssense.db")))
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(Path(__file__).resolve().parents[1] / "uploads")))
 JWT_SECRET = os.getenv("JWT_SECRET", "")
@@ -25,35 +27,150 @@ origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173,h
 origins = [origin if origin.startswith(("http://", "https://")) else f"https://{origin}" for origin in origins]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
+def object_storage_configured() -> bool:
+    required = ("S3_ENDPOINT_URL", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
+    present = [bool(os.getenv(key, "").strip()) for key in required]
+    if any(present) and not all(present):
+        raise RuntimeError("S3 object storage is partially configured; set all four required S3_* values.")
+    return all(present)
+
+
+def object_storage_client():
+    import boto3
+    from botocore.config import Config
+    return boto3.client(
+        "s3",
+        endpoint_url=os.environ["S3_ENDPOINT_URL"].strip(),
+        aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"].strip(),
+        aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"].strip(),
+        region_name=os.getenv("S3_REGION", "auto"),
+        config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 3}),
+    )
+
+
+def store_upload(filename: str, data: bytes, content_type: str) -> None:
+    if object_storage_configured():
+        object_storage_client().put_object(
+            Bucket=os.environ["S3_BUCKET"].strip(),
+            Key=f"uploads/{filename}",
+            Body=data,
+            ContentType=content_type,
+        )
+        return
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    (UPLOAD_DIR / filename).write_bytes(data)
+
+
+def read_upload(filename: str) -> bytes:
+    if object_storage_configured():
+        result = object_storage_client().get_object(
+            Bucket=os.environ["S3_BUCKET"].strip(),
+            Key=f"uploads/{filename}",
+        )
+        return result["Body"].read()
+    path = UPLOAD_DIR / filename
+    if not path.is_file():
+        raise HTTPException(404, "Image file missing")
+    return path.read_bytes()
+
+
+def remove_upload(filename: str) -> None:
+    try:
+        if object_storage_configured():
+            object_storage_client().delete_object(
+                Bucket=os.environ["S3_BUCKET"].strip(),
+                Key=f"uploads/{filename}",
+            )
+        else:
+            (UPLOAD_DIR / filename).unlink(missing_ok=True)
+    except Exception:
+        # A failed cleanup must not hide the original database/provider error.
+        pass
+
+
+def image_content_type(filename: str) -> str:
+    return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}.get(
+        Path(filename).suffix.lower(), "application/octet-stream"
+    )
+
+
+class PostgresConnection:
+    """Small DB-API adapter so existing parameterized queries work on SQLite and Postgres."""
+    is_postgres = True
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=()):
+        return self.connection.execute(sql.replace("?", "%s"), params)
+
+    def commit(self):
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+
 @contextmanager
 def db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=15)
-    con.execute("PRAGMA foreign_keys = ON")
-    con.execute("PRAGMA busy_timeout = 15000")
-    con.row_factory = sqlite3.Row
-    try: yield con
-    finally: con.close()
+    if DATABASE_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+        connection = psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
+        con = PostgresConnection(connection)
+    else:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(DB_PATH, timeout=15)
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute("PRAGMA busy_timeout = 15000")
+        con.row_factory = sqlite3.Row
+    try:
+        yield con
+    finally:
+        con.close()
+
 
 def init_db():
     with db() as con:
-        con.execute("""CREATE TABLE IF NOT EXISTS users(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-        con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL,
-            color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
-            occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id INTEGER REFERENCES users(id))""")
-        columns = {r["name"] for r in con.execute("PRAGMA table_info(wardrobe)")}
-        if "user_id" not in columns: con.execute("ALTER TABLE wardrobe ADD COLUMN user_id INTEGER REFERENCES users(id)")
-        con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
-            request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-            status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
-            result_json TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-        con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
-            filename TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        if getattr(con, "is_postgres", False):
+            con.execute("""CREATE TABLE IF NOT EXISTS users(
+                id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
+                id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+                color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
+                occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                user_id BIGINT REFERENCES users(id))""")
+            con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
+                request_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
+                status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
+                result_json TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
+                filename TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_wardrobe_user_id ON wardrobe(user_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_tryon_user_created ON tryon_jobs(user_id, created_at)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_uploads_user_id ON user_uploads(user_id)")
+        else:
+            con.execute("""CREATE TABLE IF NOT EXISTS users(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS wardrobe(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL,
+                color TEXT NOT NULL, season TEXT NOT NULL DEFAULT 'all-season',
+                occasion TEXT NOT NULL DEFAULT 'casual', image_url TEXT DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, user_id INTEGER REFERENCES users(id))""")
+            columns = {r["name"] for r in con.execute("PRAGMA table_info(wardrobe)")}
+            if "user_id" not in columns:
+                con.execute("ALTER TABLE wardrobe ADD COLUMN user_id INTEGER REFERENCES users(id)")
+            con.execute("""CREATE TABLE IF NOT EXISTS tryon_jobs(
+                request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+                status_url TEXT NOT NULL, response_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'IN_QUEUE',
+                result_json TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS user_uploads(
+                filename TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
         con.commit()
 init_db()
 
@@ -124,7 +241,7 @@ def validate_owned_image(filename: str | None, user_id: int):
         raise HTTPException(422, "Choose an image uploaded to your account")
 
 @app.get("/health")
-def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"try_on_configured":bool(os.getenv("FAL_KEY"))}
+def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"database":"postgres" if DATABASE_URL else "sqlite","object_storage_configured":object_storage_configured(),"try_on_configured":bool(os.getenv("FAL_KEY"))}
 
 @app.post("/api/auth/register",status_code=201)
 def register(data:RegisterIn):
@@ -133,9 +250,11 @@ def register(data:RegisterIn):
     if "@" not in email or "." not in email.rsplit("@",1)[-1]: raise HTTPException(422,"Enter a valid email address")
     with db() as con:
         try:
-            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?)",(email,password_hash.hash(data.password)));con.commit()
-        except sqlite3.IntegrityError: raise HTTPException(409,"An account with this email already exists")
-    return {"access_token":issue_token(cur.lastrowid),"token_type":"bearer","email":email}
+            cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?) RETURNING id",(email,password_hash.hash(data.password)))
+            user_id = cur.fetchone()["id"]
+            con.commit()
+        except (sqlite3.IntegrityError, psycopg.errors.UniqueViolation): raise HTTPException(409,"An account with this email already exists")
+    return {"access_token":issue_token(user_id),"token_type":"bearer","email":email}
 
 @app.post("/api/auth/login")
 def login(data:LoginIn):
@@ -155,9 +274,11 @@ def list_wardrobe(user=Depends(current_user)):
 def add_wardrobe(item:WardrobeIn,user=Depends(current_user)):
     validate_owned_image(item.image_url, user["id"])
     with db() as con:
-        cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?)",
-          (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]));con.commit()
-        row=con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(cur.lastrowid,user["id"])).fetchone()
+        cur=con.execute("INSERT INTO wardrobe(name,category,color,season,occasion,image_url,user_id) VALUES(?,?,?,?,?,?,?) RETURNING id",
+          (item.name,item.category,item.color,item.season,item.occasion,item.image_url,user["id"]))
+        item_id = cur.fetchone()["id"]
+        con.commit()
+        row=con.execute("SELECT * FROM wardrobe WHERE id=? AND user_id=?",(item_id,user["id"])).fetchone()
     return dict(row)
 
 @app.patch("/api/wardrobe/{item_id}")
@@ -190,17 +311,27 @@ async def upload_image(file:UploadFile=File(...),user=Depends(current_user)):
     signatures={"image/jpeg":data.startswith(b"\xff\xd8\xff"),"image/png":data.startswith(b"\x89PNG\r\n\x1a\n"),"image/webp":len(data)>12 and data[:4]==b"RIFF" and data[8:12]==b"WEBP"}
     if not signatures[file.content_type]: raise HTTPException(415,"File contents do not match the declared image type")
     filename=f"{uuid.uuid4().hex}{allowed[file.content_type]}"
-    UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(data)
-    with db() as con: con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]));con.commit()
+    store_upload(filename, data, file.content_type)
+    try:
+        with db() as con:
+            con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]))
+            con.commit()
+    except Exception:
+        remove_upload(filename)
+        raise
     return {"filename":filename,"url":f"/api/uploads/{filename}"}
 
 @app.get("/api/uploads/{filename}")
 def get_upload(filename:str,user=Depends(current_user)):
     with db() as con: owned=con.execute("SELECT filename FROM user_uploads WHERE filename=? AND user_id=?",(filename,user["id"])).fetchone()
     if not owned: raise HTTPException(404,"Image not found")
-    path=UPLOAD_DIR/filename
-    if not path.is_file(): raise HTTPException(404,"Image file missing")
-    return FileResponse(path)
+    try:
+        data = read_upload(filename)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, "Image storage is temporarily unavailable") from exc
+    return Response(content=data, media_type=image_content_type(filename), headers={"Cache-Control":"private, no-store"})
 
 @app.post("/api/recommendations")
 def recommendations(data:RecommendationIn):
@@ -277,11 +408,19 @@ def color_match(data:ColorIn):
 
 FAL_MODEL="fal-ai/fashn/tryon/v1.6"
 FAL_QUEUE="https://queue.fal.run"
-def owned_upload(filename:str,user_id:int):
-    with db() as con: row=con.execute("SELECT filename FROM user_uploads WHERE filename=? AND user_id=?",(filename,user_id)).fetchone()
-    path=UPLOAD_DIR/filename
-    if not row or not path.is_file(): raise HTTPException(404,"Uploaded image not found")
-    return path
+def owned_upload(filename:str,user_id:int) -> bytes:
+    if Path(filename).name != filename or filename in {"", ".", ".."}:
+        raise HTTPException(404, "Uploaded image not found")
+    with db() as con:
+        row=con.execute("SELECT filename FROM user_uploads WHERE filename=? AND user_id=?",(filename,user_id)).fetchone()
+    if not row:
+        raise HTTPException(404,"Uploaded image not found")
+    try:
+        return read_upload(filename)
+    except HTTPException:
+        raise HTTPException(404,"Uploaded image not found")
+    except Exception as exc:
+        raise HTTPException(502,"Image storage is temporarily unavailable") from exc
 
 @app.get("/api/try-on/status")
 def try_on_status(user=Depends(current_user)):
@@ -296,8 +435,12 @@ async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
     reservation_id=f"pending-{uuid.uuid4().hex}"
     # Reserve quota under a write lock so parallel requests cannot exceed the paid-call limit.
     with db() as con:
-        con.execute("BEGIN IMMEDIATE")
-        used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
+        if getattr(con, "is_postgres", False):
+            con.execute("SELECT pg_advisory_xact_lock(?)", (user["id"],))
+            used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND created_at::date=CURRENT_DATE",(user["id"],)).fetchone()["n"]
+        else:
+            con.execute("BEGIN IMMEDIATE")
+            used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
         if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
         con.execute(
             "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
@@ -305,14 +448,14 @@ async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
         )
         con.commit()
     try:
-        person_path=owned_upload(payload.person_image,user["id"])
-        garment_path=owned_upload(payload.garment_image,user["id"])
-        def data_uri(path:Path):
-            suffix=path.suffix.lower()
-            mime={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp"}.get(suffix)
-            if not mime: raise HTTPException(415,"Unsupported stored image type")
-            return f"data:{mime};base64,"+base64.b64encode(path.read_bytes()).decode("ascii")
-        body={"model_image":data_uri(person_path),"garment_image":data_uri(garment_path),"category":payload.category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
+        person_bytes=owned_upload(payload.person_image,user["id"])
+        garment_bytes=owned_upload(payload.garment_image,user["id"])
+        def data_uri(filename:str, image_bytes:bytes):
+            mime=image_content_type(filename)
+            if mime not in {"image/jpeg","image/png","image/webp"}:
+                raise HTTPException(415,"Unsupported stored image type")
+            return f"data:{mime};base64,"+base64.b64encode(image_bytes).decode("ascii")
+        body={"model_image":data_uri(payload.person_image,person_bytes),"garment_image":data_uri(payload.garment_image,garment_bytes),"category":payload.category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
         async with httpx.AsyncClient(timeout=45) as client:
             response=await client.post(f"{FAL_QUEUE}/{FAL_MODEL}",headers={"Authorization":f"Key {key}","Content-Type":"application/json"},json=body)
         if response.status_code>=400: raise HTTPException(502,f"Try-on provider rejected the request ({response.status_code})")
@@ -406,8 +549,15 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
             signatures={"image/jpeg":image_bytes.startswith(b"\xff\xd8\xff"),"image/png":image_bytes.startswith(b"\x89PNG\r\n\x1a\n"),"image/webp":len(image_bytes)>12 and image_bytes[:4]==b"RIFF" and image_bytes[8:12]==b"WEBP"}
             if not signatures[mime]: continue
             ext={"image/png":".png","image/jpeg":".jpg","image/webp":".webp"}[mime]
-            filename=f"{uuid.uuid4().hex}{ext}";UPLOAD_DIR.mkdir(parents=True,exist_ok=True);(UPLOAD_DIR/filename).write_bytes(image_bytes)
-            with db() as con: con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]));con.commit()
+            filename=f"{uuid.uuid4().hex}{ext}"
+            store_upload(filename, image_bytes, mime)
+            try:
+                with db() as con:
+                    con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]))
+                    con.commit()
+            except Exception:
+                remove_upload(filename)
+                raise
             images.append({"filename":filename,"url":f"/api/uploads/{filename}"})
         if not images: raise HTTPException(502,"Provider completed without a usable image result")
     with db() as con: con.execute("UPDATE tryon_jobs SET status=?,result_json=? WHERE request_id=?",(status,json.dumps(images) if images else None,request_id));con.commit()

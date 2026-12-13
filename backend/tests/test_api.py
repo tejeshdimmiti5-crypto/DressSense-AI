@@ -4,6 +4,7 @@ from app import main as api
 
 @pytest.fixture
 def client(tmp_path,monkeypatch):
+    monkeypatch.setattr(api,"DATABASE_URL","")
     monkeypatch.setattr(api,"DB_PATH",tmp_path/"test.sqlite")
     monkeypatch.setattr(api,"UPLOAD_DIR",tmp_path/"uploads")
     monkeypatch.setattr(api,"JWT_SECRET","test-secret-that-is-only-for-tests")
