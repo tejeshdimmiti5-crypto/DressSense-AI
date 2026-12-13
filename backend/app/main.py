@@ -184,7 +184,7 @@ def register(data:RegisterIn):
     with db() as con:
         try:
             cur=con.execute("INSERT INTO users(email,password_hash) VALUES(?,?) RETURNING id",(email,password_hash.hash(data.password)));con.commit()
-        except sqlite3.IntegrityError: raise HTTPException(409,"An account with this email already exists")
+        except (sqlite3.IntegrityError, psycopg.errors.UniqueViolation): raise HTTPException(409,"An account with this email already exists")
     return {"access_token":issue_token(cur.fetchone()["id"]),"token_type":"bearer","email":email}
 
 @app.post("/api/auth/login")
