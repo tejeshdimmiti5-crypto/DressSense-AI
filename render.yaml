@@ -2,21 +2,17 @@ services:
   - type: web
     name: dresssense-api
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
-    branch: feature/dresssense-completion
+    branch: main
     dockerContext: ./backend
     dockerfilePath: ./backend/Dockerfile
     healthCheckPath: /health
-    disk:
-      name: dresssense-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: DATABASE_PATH
-        value: /data/dresssense.db
+        value: /tmp/dresssense.db
       - key: UPLOAD_DIR
-        value: /data/uploads
+        value: /tmp/dresssense-uploads
       - key: JWT_SECRET
         generateValue: true
       - key: TRYON_DAILY_LIMIT
@@ -32,7 +28,7 @@ services:
   - type: web
     name: dresssense-web
     runtime: static
-    branch: feature/dresssense-completion
+    branch: main
     rootDir: frontend
     buildCommand: npm ci && npm run build
     staticPublishPath: dist
