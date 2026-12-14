@@ -35,7 +35,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql://dresssense:test-password@localhost:5432/dresssense
+      TEST_DATABASE_URL: postgresql://dresssense:test-password@localhost:5432/dresssense
     defaults:
       run:
         working-directory: backend

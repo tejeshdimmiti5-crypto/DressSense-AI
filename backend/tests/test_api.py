@@ -1,15 +1,22 @@
+import os
 import pytest
 from fastapi.testclient import TestClient
 from app import main as api
 
 @pytest.fixture
 def client(tmp_path,monkeypatch):
-    monkeypatch.setattr(api,"DATABASE_URL","")
-    monkeypatch.setattr(api,"DB_PATH",tmp_path/"test.sqlite")
-    monkeypatch.setattr(api,"UPLOAD_DIR",tmp_path/"uploads")
-    monkeypatch.setattr(api,"JWT_SECRET","test-secret-that-is-only-for-tests")
+    test_database_url = os.getenv("TEST_DATABASE_URL", "").strip()
+    monkeypatch.setattr(api, "DATABASE_URL", test_database_url)
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "test.sqlite")
+    monkeypatch.setattr(api, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(api, "JWT_SECRET", "test-secret-that-is-only-for-tests")
     api.init_db()
-    with TestClient(api.app) as c: yield c
+    if test_database_url:
+        with api.db() as con:
+            con.execute("TRUNCATE TABLE tryon_jobs, user_uploads, wardrobe, users RESTART IDENTITY CASCADE")
+            con.commit()
+    with TestClient(api.app) as c:
+        yield c
 
 def account(client,email="person@example.com"):
     response=client.post("/api/auth/register",json={"email":email,"password":"long-test-password"})
@@ -69,9 +76,22 @@ def test_login_rejects_unbounded_credentials(client):
     )
     assert response.status_code == 422
 
-def test_recommendation_and_color_match(client):
-    response=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
-    assert response.status_code==200 and len(response.json()["pieces"])>=2
+def test_recommendation_requires_a_complete_real_wardrobe(client):
+    empty=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild"})
+    assert empty.status_code==422
+    incomplete=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"}]})
+    assert incomplete.status_code==422
+    no_shoes=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"}]})
+    assert no_shoes.status_code==422
+    complete=client.post("/api/recommendations",json={"occasion":"college","style":"smart casual","weather":"mild","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"},{"name":"White sneakers","category":"shoes","color":"white"}]})
+    assert complete.status_code==200
+    assert complete.json()["pieces"]==["White shirt","Blue jeans","White sneakers"]
+    dress=client.post("/api/recommendations",json={"occasion":"party","style":"classic","weather":"mild","wardrobe":[{"name":"Black dress","category":"dress","color":"black"},{"name":"Black heels","category":"shoes","color":"black"}]})
+    assert dress.status_code==200
+    assert dress.json()["pieces"]==["Black dress","Black heels"]
+    rainy=client.post("/api/recommendations",json={"occasion":"college","style":"minimal","weather":"rainy","wardrobe":[{"name":"White shirt","category":"top","color":"white"},{"name":"Blue jeans","category":"bottom","color":"blue"},{"name":"White sneakers","category":"shoes","color":"white"}]})
+    assert rainy.status_code==200
+    assert rainy.json()["pieces"]==["White shirt","Blue jeans","White sneakers"]
     assert "navy" in client.post("/api/color-match",json={"base_color":"white"}).json()["matches"]
 
 def test_upload_and_private_image_access(client):
@@ -86,9 +106,68 @@ def test_upload_and_private_image_access(client):
     assert client.post("/api/uploads",headers=owner,files={"file":("bad.txt",b"no","text/plain")}).status_code==415
 
 
+def test_wardrobe_image_uploads_are_cleaned_only_after_last_reference(client):
+    headers = account(client, "cleanup@example.com")
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    upload = client.post(
+        "/api/uploads",
+        headers=headers,
+        files={"file": ("shared.png", png, "image/png")},
+    )
+    assert upload.status_code == 201
+    filename = upload.json()["filename"]
+    first = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "First shirt", "category": "top", "color": "white", "image_url": filename},
+    ).json()
+    second = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "Second shirt", "category": "top", "color": "cream", "image_url": filename},
+    ).json()
+
+    assert client.delete(f"/api/wardrobe/{first['id']}", headers=headers).status_code == 204
+    assert client.get(f"/api/uploads/{filename}", headers=headers).status_code == 200
+
+    assert client.delete(f"/api/wardrobe/{second['id']}", headers=headers).status_code == 204
+    assert client.get(f"/api/uploads/{filename}", headers=headers).status_code == 404
+    with api.db() as con:
+        assert con.execute("SELECT 1 FROM user_uploads WHERE filename=?", (filename,)).fetchone() is None
+
+
+def test_replacing_wardrobe_image_cleans_old_upload(client):
+    headers = account(client, "replace-image@example.com")
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    filenames = []
+    for label in ("old", "new"):
+        response = client.post(
+            "/api/uploads",
+            headers=headers,
+            files={"file": (f"{label}.png", png, "image/png")},
+        )
+        assert response.status_code == 201
+        filenames.append(response.json()["filename"])
+    item = client.post(
+        "/api/wardrobe",
+        headers=headers,
+        json={"name": "Everyday shirt", "category": "top", "color": "white", "image_url": filenames[0]},
+    ).json()
+
+    changed = client.patch(
+        f"/api/wardrobe/{item['id']}",
+        headers=headers,
+        json={"image_url": filenames[1]},
+    )
+    assert changed.status_code == 200
+    assert changed.json()["image_url"] == filenames[1]
+    assert client.get(f"/api/uploads/{filenames[0]}", headers=headers).status_code == 404
+    assert client.get(f"/api/uploads/{filenames[1]}", headers=headers).status_code == 200
+
+
 def test_upload_rejects_files_larger_than_limit(client):
     headers = account(client, "large-upload@example.com")
-    oversized = b"\\x89PNG\\r\\n\\x1a\\n" + b"x" * (8 * 1024 * 1024)
+    oversized = b"\x89PNG\r\n\x1a\n" + b"x" * (8 * 1024 * 1024)
     response = client.post(
         "/api/uploads",
         headers=headers,
@@ -132,7 +211,7 @@ def test_try_on_submission_queues_owned_images(client, monkeypatch):
     person_name = "person.png"
     garment_name = "garment.png"
     api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    image_bytes = b"\\x89PNG\\r\\n\\x1a\\n" + b"test-image"
+    image_bytes = b"\x89PNG\r\n\x1a\n" + b"test-image"
     (api.UPLOAD_DIR / person_name).write_bytes(image_bytes)
     (api.UPLOAD_DIR / garment_name).write_bytes(image_bytes)
     with api.db() as con:
@@ -201,7 +280,7 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
     stranger = account(client, "stranger@example.com")
     api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     filename = "private-person.png"
-    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"test")
+    (api.UPLOAD_DIR / filename).write_bytes(b"\x89PNG\r\n\x1a\n" + b"test")
     with api.db() as con:
         con.execute(
             "INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",
@@ -216,7 +295,7 @@ def test_try_on_submission_rejects_upload_owned_by_another_user(client, monkeypa
     assert response.status_code == 404
     # Rejected uploads must release the quota reservation instead of consuming a paid try-on slot.
     with api.db() as con:
-        remaining = con.execute("SELECT COUNT(*) FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()[0]
+        remaining = con.execute("SELECT COUNT(*) AS count FROM tryon_jobs WHERE user_id=?", (2,)).fetchone()["count"]
     assert remaining == 0
 
 
@@ -270,7 +349,7 @@ def test_registration_does_not_create_account_when_jwt_secret_missing(client, mo
     )
     assert response.status_code == 503
     with api.db() as con:
-        count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        count = con.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
     assert count == 0
 
 
@@ -279,7 +358,7 @@ def test_wardrobe_rejects_another_users_uploaded_image(client):
     stranger = account(client, "image-stranger@example.com")
     filename = "owner-private.png"
     api.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    (api.UPLOAD_DIR / filename).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"private")
+    (api.UPLOAD_DIR / filename).write_bytes(b"\x89PNG\r\n\x1a\n" + b"private")
     with api.db() as con:
         con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)", (filename, 1))
         con.commit()
