@@ -1,4 +1,5 @@
-name: CI
+
+name: DressSense CI
 
 on:
   workflow_dispatch:
@@ -6,8 +7,6 @@ on:
     branches:
       - "**"
   pull_request:
-    branches:
-      - main
 
 permissions:
   contents: read
@@ -17,58 +16,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend:
-    name: Backend tests
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: dresssense
-          POSTGRES_PASSWORD: test-password
-          POSTGRES_DB: dresssense
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U dresssense -d dresssense"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      TEST_DATABASE_URL: postgresql://dresssense:test-password@localhost:5432/dresssense
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - name: Install backend dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Compile backend
-        run: python -m compileall -q app tests
-      - name: Run API tests
-        run: python -m pytest -q
-      - name: Build backend Docker image
-        run: docker build -t dresssense-api:ci .
-
   frontend:
-    name: Frontend production build
+    name: Frontend lint and production build
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: frontend
+        working-directory: client
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: frontend/package.json
-      - name: Install frontend dependencies
-        run: npm install
-      - name: Build frontend
-        run: npm run build
+          cache-dependency-path: client/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  backend:
+    name: Backend API tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: server/requirements-test.txt
+
+      - run: python -m pip install -r server/requirements-test.txt
+      - run: python -m compileall -q server
+      - run: python -m pytest -q server/tests
