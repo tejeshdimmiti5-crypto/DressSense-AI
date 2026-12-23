@@ -2,7 +2,7 @@
 
 A personal fashion studio with account-scoped wardrobes, outfit recommendations, image uploads and colour matching. React + TypeScript frontend, FastAPI backend and SQLite persistence.
 
-The active application is in `frontend/` and `backend/`. The older `client/` directory is a legacy starter and is not used by the current Docker Compose or deployment instructions.
+The active application is in `frontend/` and `backend/`. The older `client/` directory is a legacy starter and is not used by CI, Docker Compose or the deployment instructions.
 
 ## Current capabilities
 
