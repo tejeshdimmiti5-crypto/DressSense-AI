@@ -1,6 +1,8 @@
+import io
 import os
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 from app import main as api
 
 @pytest.fixture
@@ -97,7 +99,7 @@ def test_recommendation_requires_a_complete_real_wardrobe(client):
 def test_upload_and_private_image_access(client):
     owner=account(client,"owner@example.com")
     stranger=account(client,"stranger@example.com")
-    png=b"\x89PNG\r\n\x1a\n"+b"\x00"*16
+    png=png_bytes()
     uploaded=client.post("/api/uploads",headers=owner,files={"file":("shirt.png",png,"image/png")})
     assert uploaded.status_code==201
     filename=uploaded.json()["filename"]
@@ -108,7 +110,7 @@ def test_upload_and_private_image_access(client):
 
 def test_wardrobe_image_uploads_are_cleaned_only_after_last_reference(client):
     headers = account(client, "cleanup@example.com")
-    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    png = png_bytes()
     upload = client.post(
         "/api/uploads",
         headers=headers,
@@ -138,7 +140,7 @@ def test_wardrobe_image_uploads_are_cleaned_only_after_last_reference(client):
 
 def test_replacing_wardrobe_image_cleans_old_upload(client):
     headers = account(client, "replace-image@example.com")
-    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    png = png_bytes()
     filenames = []
     for label in ("old", "new"):
         response = client.post(
@@ -400,3 +402,125 @@ def test_recommendations_rank_items_for_occasion_weather_style_and_color(client)
         "Navy monsoon raincoat",
     ]
 
+
+
+def png_bytes(color=(30, 120, 200)):
+    buffer = io.BytesIO()
+    Image.new("RGB", (32, 48), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def upload_png(client, headers, color):
+    response = client.post("/api/uploads", headers=headers, files={"file": ("a.png", png_bytes(color), "image/png")})
+    assert response.status_code == 201
+    return response.json()["filename"]
+
+
+class Reply:
+    def __init__(self, status_code=200, data=None):
+        self.status_code, self.data = status_code, data
+
+    def json(self):
+        return self.data
+
+
+def fake_provider(monkeypatch, status=None, result=None, image_url="https://cdn.fashn.ai/x/output_0.png", post_error=None):
+    """Stand in for fal.ai and its media host; everything else is the real application."""
+    generated = png_bytes((10, 200, 30))
+
+    class Media:
+        status_code = 200
+        headers = {"content-type": "image/png"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def aiter_bytes(self):
+            yield generated
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, headers, json):
+            if post_error:
+                raise post_error
+            base = "https://queue.fal.run/job-1"
+            return Reply(data={"request_id": "job-1", "status_url": base + "/status", "response_url": base})
+
+        async def get(self, url, headers):
+            if url.endswith("/status"):
+                return status or Reply(data={"status": "COMPLETED"})
+            return result or Reply(data={"images": [{"url": image_url}]})
+
+        def stream(self, method, url):
+            return Media()
+
+    monkeypatch.setenv("FAL_KEY", "test-key")
+    monkeypatch.setattr(api.httpx, "AsyncClient", Client)
+    return generated
+
+
+def start_try_on(client):
+    headers = account(client)
+    body = {"person_image": upload_png(client, headers, (1, 2, 3)), "garment_image": upload_png(client, headers, (4, 5, 6))}
+    return headers, client.post("/api/try-on", headers=headers, json=body)
+
+
+@pytest.mark.parametrize("host", ["cdn.fashn.ai", "v3.fal.media"])
+def test_two_uploads_produce_a_downloadable_result(client, monkeypatch, host):
+    generated = fake_provider(monkeypatch, image_url=f"https://{host}/x/output_0.png")
+    headers, started = start_try_on(client)
+    assert started.status_code == 202
+    done = client.get("/api/try-on/job-1", headers=headers).json()
+    assert done["status"] == "COMPLETED"
+    assert client.get(done["images"][0]["url"], headers=headers).content == generated
+
+
+def test_result_from_untrusted_host_is_rejected(client, monkeypatch):
+    fake_provider(monkeypatch, image_url="https://cdn.fashn.ai.example.com/output.png")
+    headers, _ = start_try_on(client)
+    assert client.get("/api/try-on/job-1", headers=headers).status_code == 502
+
+
+@pytest.mark.parametrize("failure", [
+    {"status": Reply(data={"status": "COMPLETED", "error": "boom"})},
+    {"result": Reply(422, {})},
+])
+def test_model_failure_is_reported_as_failed(client, monkeypatch, failure):
+    fake_provider(monkeypatch, **failure)
+    headers, _ = start_try_on(client)
+    for _ in range(2):
+        response = client.get("/api/try-on/job-1", headers=headers)
+        assert response.json()["status"] == "FAILED"
+        assert response.json()["error"]
+
+
+def test_provider_timeout_returns_504_and_releases_quota(client, monkeypatch):
+    fake_provider(monkeypatch, post_error=api.httpx.ReadTimeout("slow"))
+    _, started = start_try_on(client)
+    assert started.status_code == 504
+    with api.db() as con:
+        assert con.execute("SELECT COUNT(*) AS n FROM tryon_jobs").fetchone()["n"] == 0
+
+
+def test_missing_image_is_rejected(client, monkeypatch):
+    fake_provider(monkeypatch)
+    headers = account(client)
+    response = client.post("/api/try-on", headers=headers, json={"person_image": "only-one.png"})
+    assert response.status_code == 422
+
+
+def test_damaged_image_is_rejected(client):
+    headers = account(client)
+    files = {"file": ("a.png", b"\x89PNG\r\n\x1a\nnot really", "image/png")}
+    assert client.post("/api/uploads", headers=headers, files=files).status_code == 415

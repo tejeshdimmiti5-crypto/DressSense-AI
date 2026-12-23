@@ -17,13 +17,15 @@ services:
         value: /tmp/dresssense-uploads
       - key: JWT_SECRET
         generateValue: true
+      - key: FAL_KEY
+        sync: false
       - key: TRYON_DAILY_LIMIT
         value: "5"
       - key: CORS_ORIGINS
         fromService:
           type: web
           name: dresssense-web
-          property: host
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
 
   - type: web
     name: dresssense-web
@@ -37,4 +39,4 @@ services:
         fromService:
           type: web
           name: dresssense-api
-          property: host
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
