@@ -201,6 +201,10 @@ class RecommendationIn(BaseModel):
     weather: str = Field(default="mild", min_length=1, max_length=30)
     preferred_colors: list[str] = Field(default_factory=list)
     wardrobe: list[WardrobeIn] = Field(default_factory=list)
+class ImageAnalysisIn(BaseModel):
+    image: str = Field(min_length=1, max_length=100)
+    purpose: Literal["identify", "styling"] = "identify"
+
 class ColorIn(BaseModel):
     base_color: str = Field(min_length=1, max_length=40)
     occasion: str = Field(default="everyday", min_length=1, max_length=40)
@@ -402,6 +406,81 @@ def get_upload(filename:str,user=Depends(current_user)):
     except Exception as exc:
         raise HTTPException(502, "Image storage is temporarily unavailable") from exc
     return Response(content=data, media_type=image_content_type(filename), headers={"Cache-Control":"private, no-store"})
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+def gemini_generate(prompt: str, image_bytes: bytes | None = None, image_mime: str | None = None) -> str:
+    """Call Gemini from the server; the API key is never sent to the browser."""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "Gemini is not configured. Add GEMINI_API_KEY to the backend environment.")
+    parts = [{"text": prompt}]
+    if image_bytes is not None:
+        if image_mime not in {"image/jpeg", "image/png", "image/webp"}:
+            raise HTTPException(415, "Unsupported image type for Gemini analysis")
+        parts.append({"inline_data": {"mime_type": image_mime, "data": base64.b64encode(image_bytes).decode("ascii")}})
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    try:
+        response = httpx.post(
+            url,
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={"contents": [{"role": "user", "parts": parts}],
+                  "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}},
+            timeout=45,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        text_value = payload["candidates"][0]["content"]["parts"][0]["text"]
+        if not isinstance(text_value, str) or not text_value.strip():
+            raise ValueError("Empty Gemini response")
+        return text_value.strip()
+    except HTTPException:
+        raise
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "Gemini took too long to respond. Please try again.") from exc
+    except httpx.HTTPStatusError as exc:
+        # Do not expose provider response bodies or API credentials to clients.
+        status = exc.response.status_code
+        if status in (401, 403):
+            raise HTTPException(502, "Gemini rejected the server API key. Check GEMINI_API_KEY and its API access.") from exc
+        if status == 429:
+            raise HTTPException(429, "Gemini quota or rate limit reached. Try again later.") from exc
+        raise HTTPException(502, "Gemini could not process this request.") from exc
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise HTTPException(502, "Gemini returned an invalid response. Please try again.") from exc
+
+
+def parse_gemini_json(raw: str) -> dict:
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(502, "Gemini returned an invalid structured response.") from exc
+    if not isinstance(value, dict):
+        raise HTTPException(502, "Gemini returned an invalid structured response.")
+    return value
+
+
+@app.post("/api/analyze-image")
+def analyze_image(data: ImageAnalysisIn, user=Depends(current_user)):
+    image_bytes = owned_upload(data.image, user["id"])
+    mime = image_content_type(data.image)
+    purpose = data.purpose
+    prompt = (
+        "Analyze this clothing/fashion image. Return JSON only with keys: "
+        "item_type (string), colors (array of strings), pattern (string), "
+        "style (string), occasion_suggestions (array of strings), season (string), "
+        "description (string), styling_tips (array of strings). "
+        "Be concise, describe only visible attributes, and do not infer identity or sensitive traits."
+        if purpose == "identify" else
+        "Analyze this fashion image for styling. Return JSON only with keys: "
+        "item_type (string), colors (array of strings), style (string), "
+        "occasion_suggestions (array of strings), season (string), "
+        "styling_tips (array of strings), complementary_colors (array of strings). "
+        "Base all observations on visible clothing only."
+    )
+    result = parse_gemini_json(gemini_generate(prompt, image_bytes, mime))
+    return {"analysis": result, "provider": "Google Gemini", "model": GEMINI_MODEL}
+
 
 @app.post("/api/recommendations")
 def recommendations(data:RecommendationIn):
