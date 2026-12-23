@@ -84,7 +84,7 @@ Photos over 8 MB are resized in the browser. If generation takes more than about
 | Variable | Purpose |
 |---|---|
 | `JWT_SECRET` | Required signing secret for sessions; never commit it |
-| `FAL_KEY` | Optional fal.ai API key for paid FASHN virtual try-on; backend only |
+| `FAL_KEY` | Optional fal.ai API key for paid FASHN virtual try-on; backend only |\n| `GEMINI_API_KEY` | Optional Google Gemini API key for AI outfit recommendations and clothing-image analysis; backend only |\n| `GEMINI_MODEL` | Gemini model name (default `gemini-2.5-flash`) |
 | `TRYON_DAILY_LIMIT` | Per-account daily paid try-on limit (default 5) |
 | `DATABASE_PATH` | SQLite database path |
 | `UPLOAD_DIR` | Persistent image upload directory |
