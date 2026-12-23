@@ -492,6 +492,52 @@ def recommendations(data:RecommendationIn):
         raise HTTPException(422, "Add a dress, or add both a top and bottom, before generating an outfit")
     if "shoes" not in categories:
         raise HTTPException(422, "Add shoes to your wardrobe before generating a complete outfit")
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        wardrobe_data = [
+            {"name": item.name, "category": item.category, "color": item.color,
+             "season": item.season, "occasion": item.occasion}
+            for item in items
+        ]
+        prompt = (
+            "You are a practical personal stylist. Recommend one complete outfit using ONLY "
+            "the exact clothing item names in the supplied wardrobe. Do not invent items. "
+            "Return only valid JSON with keys title (string), pieces (array of exact item-name "
+            "strings), and styling_tip (string). Include shoes and either a dress or a top "
+            "plus bottom.\n"
+            + json.dumps({"occasion": data.occasion, "style": data.style,
+                          "weather": data.weather, "preferred_colors": data.preferred_colors,
+                          "wardrobe": wardrobe_data}, ensure_ascii=False)
+        )
+        try:
+            result = parse_gemini_json(gemini_generate(prompt))
+            allowed = {item.name.casefold(): item.name for item in items}
+            raw_pieces = result.get("pieces", [])
+            safe_pieces = []
+            if isinstance(raw_pieces, list):
+                for name in raw_pieces:
+                    if isinstance(name, str) and name.casefold() in allowed:
+                        exact_name = allowed[name.casefold()]
+                        if exact_name not in safe_pieces:
+                            safe_pieces.append(exact_name)
+            valid_categories = {item.category for item in items if item.name in safe_pieces}
+            has_main = "dress" in valid_categories or {"top", "bottom"}.issubset(valid_categories)
+            if has_main and "shoes" in valid_categories:
+                return {
+                    "title": str(result.get("title") or f"{data.style.title()} {data.occasion.title()} Look")[:100],
+                    "occasion": data.occasion,
+                    "style": data.style,
+                    "weather": data.weather,
+                    "pieces": safe_pieces,
+                    "styling_tip": str(result.get("styling_tip") or "Choose complementary colours and balanced proportions.")[:500],
+                    "disclaimer": "AI styling recommendation powered by Google Gemini. This is not an AI-generated virtual try-on.",
+                    "provider": "Google Gemini",
+                    "model": GEMINI_MODEL,
+                }
+        except HTTPException:
+            raise
+        except (TypeError, ValueError, KeyError):
+            # An unusable model response falls through to the deterministic recommendation.
+            pass
     weather=data.weather.strip().lower()
     occasion=data.occasion.strip().lower()
     style=data.style.strip().lower()
