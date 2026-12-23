@@ -524,3 +524,50 @@ def test_damaged_image_is_rejected(client):
     headers = account(client)
     files = {"file": ("a.png", b"\x89PNG\r\n\x1a\nnot really", "image/png")}
     assert client.post("/api/uploads", headers=headers, files=files).status_code == 415
+
+
+
+def test_gemini_recommendations_use_only_wardrobe_items(client, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(
+        api,
+        "gemini_generate",
+        lambda prompt, image_bytes=None, image_mime=None: (
+            '{"title":"College look","pieces":["White shirt","Blue jeans","White sneakers"],'
+            '"styling_tip":"Keep the palette balanced."}'
+        ),
+    )
+    response = client.post(
+        "/api/recommendations",
+        json={
+            "occasion": "college",
+            "style": "smart casual",
+            "weather": "mild",
+            "wardrobe": [
+                {"name": "White shirt", "category": "top", "color": "white"},
+                {"name": "Blue jeans", "category": "bottom", "color": "blue"},
+                {"name": "White sneakers", "category": "shoes", "color": "white"},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["pieces"] == ["White shirt", "Blue jeans", "White sneakers"]
+    assert response.json()["disclaimer"].startswith("AI styling recommendation")
+
+
+def test_gemini_image_analysis_requires_owned_upload_and_key(client, monkeypatch):
+    headers = account(client, "gemini-image@example.com")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    upload = client.post(
+        "/api/uploads",
+        headers=headers,
+        files={"file": ("shirt.png", png_bytes(), "image/png")},
+    )
+    assert upload.status_code == 201
+    response = client.post(
+        "/api/analyze-image",
+        headers=headers,
+        json={"image": upload.json()["filename"], "purpose": "identify"},
+    )
+    assert response.status_code == 503
+    assert "GEMINI_API_KEY" in response.json()["detail"]
