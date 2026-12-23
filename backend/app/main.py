@@ -267,7 +267,7 @@ def cleanup_unreferenced_upload(filename: str | None, user_id: int) -> None:
 
 
 @app.get("/health")
-def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"database":"postgres" if DATABASE_URL else "sqlite","object_storage_configured":object_storage_configured(),"try_on_configured":bool(os.getenv("FAL_KEY"))}
+def health(): return {"status":"ok","service":"dresssense-api","version":"1.1.0","auth_configured":bool(JWT_SECRET),"database":"postgres" if DATABASE_URL else "sqlite","object_storage_configured":object_storage_configured(),"try_on_configured":bool(os.getenv("FAL_KEY")), "gemini_configured":bool(os.getenv("GEMINI_API_KEY", "").strip())}
 
 @app.post("/api/auth/register",status_code=201)
 def register(data:RegisterIn):
@@ -488,6 +488,255 @@ def recommendations(data:RecommendationIn):
     if not items:
         raise HTTPException(422, "Add wardrobe items before generating an outfit")
     categories={item.category for item in items}
+    if "dress" not in categories and not {"top", "bottom"}.issubset(categories):
+        raise HTTPException(422, "Add a dress, or add both a top and bottom, before generating an outfit")
+    if "shoes" not in categories:
+        raise HTTPException(422, "Add shoes to your wardrobe before generating a complete outfit")
+    weather=data.weather.strip().lower()
+    occasion=data.occasion.strip().lower()
+    style=data.style.strip().lower()
+    colors=[color.strip().lower() for color in data.preferred_colors if color.strip()]
+    if not colors and items:
+        counts={color:sum(1 for item in items if item.color.strip().lower()==color) for color in {item.color.strip().lower() for item in items}}
+        colors=[max(counts,key=counts.get)]
+    anchor=colors[0] if colors else "navy"
+    palette=PALETTES.get(anchor,[])
+
+    style_terms={
+        "minimal":("minimal","plain","solid","basic","neutral","simple"),
+        "smart casual":("shirt","trouser","blazer","loafer","chino","tailored"),
+        "streetwear":("hoodie","sneaker","oversized","graphic","cargo","denim"),
+        "classic":("classic","coat","shirt","trouser","leather","navy","black","white"),
+        "bohemian":("floral","linen","flowy","embroidered","earth","relaxed"),
+        "quiet luxury":("linen","cashmere","wool","tailored","neutral","cream","beige","camel"),
+    }
+    weather_seasons={
+        "warm":{"summer","all-season"},
+        "hot":{"summer","all-season"},
+        "cool":{"winter","all-season"},
+        "cold":{"winter","all-season"},
+        "rainy":{"monsoon","winter","all-season"},
+        "mild":{"all-season","spring","autumn"},
+    }
+    preferred_seasons=weather_seasons.get(weather,{"all-season"})
+
+    def score(item):
+        value=0
+        item_occasion=item.occasion.strip().lower()
+        if item_occasion==occasion:
+            value+=5
+        elif item_occasion in {"casual","everyday","all"}:
+            value+=1
+        item_season=item.season.strip().lower()
+        if item_season in preferred_seasons:
+            value+=3 if item_season!="all-season" else 2
+        item_color=item.color.strip().lower()
+        if item_color in colors:
+            value+=5
+        elif item_color in palette:
+            value+=2
+        searchable=f"{item.name} {item.color} {item.category}".lower()
+        if any(term in searchable for term in style_terms.get(style,())):
+            value+=2
+        return value
+
+    by={category:sorted((item for item in items if item.category==category),key=score,reverse=True)
+        for category in ("top","bottom","dress","shoes","outerwear","accessory")}
+    if by["dress"]:
+        pieces=[by["dress"][0].name]
+    else:
+        pieces=[by["top"][0].name, by["bottom"][0].name]
+    pieces.append(by["shoes"][0].name)
+    if weather in ("cold","cool","rainy") and by["outerwear"]:
+        pieces.append(by["outerwear"][0].name)
+    if by["accessory"]:
+        pieces.append(by["accessory"][0].name)
+    return {"title":f"{data.style.title()} {data.occasion.title()} Look","occasion":data.occasion,
+            "style":data.style,"weather":data.weather,"pieces":pieces,
+            "styling_tip":f"Build around {anchor}; balance proportions, season and occasion with complementary colours.",
+            "disclaimer":"Rule-based styling recommendation. This is not an AI-generated virtual try-on."}
+
+PALETTES={"black":["white","cream","camel","silver","burgundy"],"white":["navy","denim","olive","black","tan"],"blue":["white","beige","grey","brown","cream"],"navy":["white","camel","light blue","burgundy","grey"],"red":["black","white","denim","cream","navy"],"green":["cream","brown","black","white","tan"],"beige":["white","brown","olive","navy","black"],"pink":["white","grey","navy","cream","denim"],"brown":["cream","blue","white","olive","black"],"grey":["black","white","navy","pink","burgundy"]}
+@app.post("/api/color-match")
+def color_match(data:ColorIn):
+    return {"base_color":data.base_color,"occasion":data.occasion,"matches":PALETTES.get(data.base_color.strip().lower(),["white","black","navy","beige","grey"]),"tip":"Use one dominant colour, one supporting neutral, and a small accent."}
+
+FAL_MODEL="fal-ai/fashn/tryon/v1.6"
+FAL_QUEUE="https://queue.fal.run"
+def owned_upload(filename:str,user_id:int) -> bytes:
+    if Path(filename).name != filename or filename in {"", ".", ".."}:
+        raise HTTPException(404, "Uploaded image not found")
+    with db() as con:
+        row=con.execute("SELECT filename FROM user_uploads WHERE filename=? AND user_id=?",(filename,user_id)).fetchone()
+    if not row:
+        raise HTTPException(404,"Uploaded image not found")
+    try:
+        return read_upload(filename)
+    except HTTPException:
+        raise HTTPException(404,"Uploaded image not found")
+    except Exception as exc:
+        raise HTTPException(502,"Image storage is temporarily unavailable") from exc
+
+@app.get("/api/try-on/status")
+def try_on_status(user=Depends(current_user)):
+    configured=bool(os.getenv("FAL_KEY", "").strip())
+    return {"available":configured,"provider":"fal.ai FASHN v1.6" if configured else None,"model":FAL_MODEL,"message":"Virtual try-on is ready to submit paid inference jobs." if configured else "Set FAL_KEY on the backend to enable real virtual try-on. Never put this key in the frontend."}
+
+@app.post("/api/try-on",status_code=202)
+async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
+    key=os.getenv("FAL_KEY", "").strip()
+    if not key: raise HTTPException(503,"Virtual try-on is not configured. Add FAL_KEY to the backend environment.")
+    daily_limit=max(1,int(os.getenv("TRYON_DAILY_LIMIT","5")))
+    reservation_id=f"pending-{uuid.uuid4().hex}"
+    # Reserve quota under a write lock so parallel requests cannot exceed the paid-call limit.
+    with db() as con:
+        if getattr(con, "is_postgres", False):
+            con.execute("SELECT pg_advisory_xact_lock(?)", (user["id"],))
+            used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND created_at::date=CURRENT_DATE",(user["id"],)).fetchone()["n"]
+        else:
+            con.execute("BEGIN IMMEDIATE")
+            used=con.execute("SELECT COUNT(*) AS n FROM tryon_jobs WHERE user_id=? AND date(created_at)=date('now')",(user["id"],)).fetchone()["n"]
+        if used>=daily_limit: raise HTTPException(429,f"Daily virtual try-on limit reached ({daily_limit} per day)")
+        con.execute(
+            "INSERT INTO tryon_jobs(request_id,user_id,status_url,response_url,status) VALUES(?,?,?,?,?)",
+            (reservation_id,user["id"],f"{FAL_QUEUE}/pending",f"{FAL_QUEUE}/pending","SUBMITTING"),
+        )
+        con.commit()
+    try:
+        person_bytes=owned_upload(payload.person_image,user["id"])
+        garment_bytes=owned_upload(payload.garment_image,user["id"])
+        def data_uri(filename:str, image_bytes:bytes):
+            mime=image_content_type(filename)
+            if mime not in {"image/jpeg","image/png","image/webp"}:
+                raise HTTPException(415,"Unsupported stored image type")
+            return f"data:{mime};base64,"+base64.b64encode(image_bytes).decode("ascii")
+        body={"model_image":data_uri(payload.person_image,person_bytes),"garment_image":data_uri(payload.garment_image,garment_bytes),"category":payload.category,"mode":"balanced","num_samples":1,"enable_safety_checker":True}
+        async with httpx.AsyncClient(timeout=45) as client:
+            response=await client.post(f"{FAL_QUEUE}/{FAL_MODEL}",headers={"Authorization":f"Key {key}","Content-Type":"application/json"},json=body)
+        if response.status_code>=400: raise HTTPException(502,f"Try-on provider rejected the request ({response.status_code})")
+        try:
+            data=response.json()
+        except ValueError as exc:
+            raise HTTPException(502,"Provider returned an invalid queue response") from exc
+        if not isinstance(data,dict): raise HTTPException(502,"Provider returned an invalid queue response")
+        request_id=data.get("request_id"); status_url=data.get("status_url"); response_url=data.get("response_url")
+        if not all(isinstance(v,str) and v for v in (request_id,status_url,response_url)):
+            raise HTTPException(502,"Provider returned an invalid queue response")
+        if any(urlparse(v).scheme!="https" or urlparse(v).hostname!="queue.fal.run" for v in (status_url,response_url)):
+            raise HTTPException(502,"Provider returned an unexpected queue URL")
+        with db() as con:
+            cur=con.execute(
+                "UPDATE tryon_jobs SET request_id=?,status_url=?,response_url=?,status='IN_QUEUE' WHERE request_id=? AND user_id=?",
+                (request_id,status_url,response_url,reservation_id,user["id"]),
+            )
+            con.commit()
+            if not cur.rowcount: raise HTTPException(500,"Could not save the try-on request")
+        return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
+    except httpx.HTTPError as exc:
+        timed_out=isinstance(exc,httpx.TimeoutException)
+        with db() as con:
+            con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
+            con.commit()
+        if timed_out: raise HTTPException(504,"The try-on provider took too long to respond. Please try again.") from exc
+        raise HTTPException(502,"Could not reach the virtual try-on provider") from exc
+    except Exception:
+        with db() as con:
+            con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
+            con.commit()
+        raise
+
+TRYON_FAILED="The model could not generate this try-on. Use a clear, front-facing photo of one person and a single garment."
+
+
+def fail_job(request_id:str):
+    with db() as con:
+        con.execute("UPDATE tryon_jobs SET status='FAILED' WHERE request_id=?",(request_id,))
+        con.commit()
+    return {"request_id":request_id,"status":"FAILED","images":[],"error":TRYON_FAILED}
+
+
+@app.get("/api/try-on/{request_id}")
+async def get_try_on(request_id:str,user=Depends(current_user)):
+    with db() as con: job=con.execute("SELECT * FROM tryon_jobs WHERE request_id=? AND user_id=?",(request_id,user["id"])).fetchone()
+    if not job: raise HTTPException(404,"Try-on request not found")
+    if job["status"]=="COMPLETED" and job["result_json"]:
+        return {"request_id":request_id,"status":"COMPLETED","images":json.loads(job["result_json"])}
+    if job["status"]=="FAILED":
+        return {"request_id":request_id,"status":"FAILED","images":[],"error":TRYON_FAILED}
+    key=os.getenv("FAL_KEY","").strip()
+    if not key: raise HTTPException(503,"FAL_KEY is not configured")
+    headers={"Authorization":f"Key {key}"}
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            status_response=await client.get(job["status_url"],headers=headers)
+            if status_response.status_code>=400: raise HTTPException(502,"Could not read try-on job status")
+            try:
+                status_data=status_response.json()
+            except ValueError as exc:
+                raise HTTPException(502,"Provider returned an invalid job status") from exc
+            if not isinstance(status_data,dict):
+                raise HTTPException(502,"Provider returned an invalid job status")
+            status=status_data.get("status","UNKNOWN")
+            if not isinstance(status,str):
+                status="UNKNOWN"
+            result_data=None
+            if status=="FAILED" or (status=="COMPLETED" and status_data.get("error")):
+                return fail_job(request_id)
+            if status=="COMPLETED":
+                result_response=await client.get(job["response_url"],headers=headers)
+                # A 4xx here means the model rejected the job, so polling again cannot help.
+                if 400<=result_response.status_code<500 and result_response.status_code not in (401,403,408,429):
+                    return fail_job(request_id)
+                if result_response.status_code>=400: raise HTTPException(502,"Try-on completed but result retrieval failed")
+                try:
+                    result_data=result_response.json()
+                except ValueError as exc:
+                    raise HTTPException(502,"Provider returned an invalid try-on result") from exc
+                if not isinstance(result_data,dict):
+                    raise HTTPException(502,"Provider returned an invalid try-on result")
+    except httpx.TimeoutException: raise HTTPException(504,"The try-on provider took too long to respond")
+    except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
+    images=[]
+    if result_data:
+        for image in result_data.get("images",[]):
+            if not isinstance(image,dict):
+                continue
+            image_url=image.get("url")
+            if not image_url: continue
+            parsed=urlparse(image_url)
+            if parsed.scheme!="https" or not trusted_result_host(parsed.hostname): continue
+            try:
+                chunks=[];total=0;too_large=False
+                async with httpx.AsyncClient(timeout=60,follow_redirects=False) as client:
+                    async with client.stream("GET",image_url) as media:
+                        mime=media.headers.get("content-type","").split(";")[0]
+                        if media.status_code!=200 or mime not in ("image/png","image/jpeg","image/webp"): continue
+                        declared=media.headers.get("content-length")
+                        if declared and int(declared)>12*1024*1024: continue
+                        async for chunk in media.aiter_bytes():
+                            total+=len(chunk)
+                            if total>12*1024*1024:
+                                too_large=True;break
+                            chunks.append(chunk)
+                if too_large: continue
+                image_bytes=b"".join(chunks)
+            except (httpx.HTTPError,ValueError): continue
+            signatures={"image/jpeg":image_bytes.startswith(b"\xff\xd8\xff"),"image/png":image_bytes.startswith(b"\x89PNG\r\n\x1a\n"),"image/webp":len(image_bytes)>12 and image_bytes[:4]==b"RIFF" and image_bytes[8:12]==b"WEBP"}
+            if not signatures[mime]: continue
+            ext={"image/png":".png","image/jpeg":".jpg","image/webp":".webp"}[mime]
+            filename=f"{uuid.uuid4().hex}{ext}"
+            store_upload(filename, image_bytes, mime)
+            try:
+                with db() as con:
+                    con.execute("INSERT INTO user_uploads(filename,user_id) VALUES(?,?)",(filename,user["id"]))
+                    con.commit()
+            except Exception:
+                remove_upload(filename)
+                raise
+            images.append({"filename":filename,"url":f"/api/uploads/{filename}"})
+        if not images: raise HTTPException(502,"Provider completed without a usable image result")
+    with db() as con: con.execute("UPDATE tryon_jobs SET status=?,result_json=? WHERE request_id=?",(status,json.dumps(images) if images else None,request_id));con.commit()
+    return {"request_id":request_id,"status":status,"queue_position":status_data.get("queue_position"),"images":images,"error":status_data.get("error")}    categories={item.category for item in items}
     if "dress" not in categories and not {"top", "bottom"}.issubset(categories):
         raise HTTPException(422, "Add a dress, or add both a top and bottom, before generating an outfit")
     if "shoes" not in categories:
