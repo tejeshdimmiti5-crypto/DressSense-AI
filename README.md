@@ -2,7 +2,7 @@
 
 A personal fashion studio with account-scoped wardrobes, outfit recommendations, image uploads and colour matching. React + TypeScript frontend, FastAPI backend and SQLite persistence.
 
-The active application is in `frontend/` and `backend/`. The older `client/` directory is a legacy starter and is not used by the current Docker Compose or deployment instructions.
+The active application is in `frontend/` and `backend/`. The older `client/` directory is a legacy starter and is not used by CI, Docker Compose or the deployment instructions.
 
 ## Current capabilities
 
@@ -54,6 +54,18 @@ npm install
 # Set VITE_API_URL=http://localhost:8000 in frontend/.env.local
 npm run dev
 ```
+
+## Virtual try-on setup and usage
+
+The web app uses fal.ai's hosted FASHN v1.6 model through the backend. `server/` is a separate, optional self-hosted GPU service; the web app does not call it.
+
+1. Create a fal.ai account, add billing and create an API key. Generation is paid (listed at about $0.075 per image; check current pricing).
+2. Set `FAL_KEY` on the **backend only**: in `.env` for Docker Compose, or in the `dresssense-api` environment on Render. Never put it in the frontend or commit it.
+3. On Render, check that `CORS_ORIGINS` on the API is the frontend's `*.onrender.com` hostname and `VITE_API_URL` on the static site is the API's. Rebuild the static site after changing `VITE_API_URL`.
+4. Check `GET /health`: it should report `"try_on_configured": true`.
+5. Sign in, open **Virtual try-on**, choose a person photo and a garment photo (JPEG, PNG or WebP), accept the consent box and generate. Download the result from the same page.
+
+Photos over 8 MB are resized in the browser. If generation takes more than about four minutes, **Check again** resumes the same job without submitting a new one, as long as the page stays open. Without S3 storage and `DATABASE_URL`, the free Render tier loses uploads and results when it restarts.
 
 ## API overview
 

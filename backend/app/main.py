@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, sqlite3, uuid, base64, json
+import os, sqlite3, uuid, base64, json, io
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -12,6 +12,7 @@ from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 import httpx
+from PIL import Image
 from pydantic import BaseModel, Field
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -350,6 +351,26 @@ def delete_wardrobe(item_id:int,user=Depends(current_user)):
     if cur.rowcount:
         cleanup_unreferenced_upload(existing["image_url"], user["id"])
 
+MAX_IMAGE_PIXELS = 40_000_000
+
+
+def decodes_as_image(data: bytes) -> bool:
+    """A matching file signature is not enough: make sure the pixels can be read."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                return False
+            image.load()
+    except Exception:
+        return False
+    return True
+
+
+def trusted_result_host(hostname: str | None) -> bool:
+    """FASHN results are served from fal.ai media hosts or from FASHN's CDN."""
+    return bool(hostname) and (hostname in {"fal.media", "cdn.fashn.ai"} or hostname.endswith(".fal.media"))
+
+
 @app.post("/api/uploads",status_code=201)
 async def upload_image(file:UploadFile=File(...),user=Depends(current_user)):
     allowed={"image/jpeg":".jpg","image/png":".png","image/webp":".webp"}
@@ -358,6 +379,7 @@ async def upload_image(file:UploadFile=File(...),user=Depends(current_user)):
     if len(data)>8*1024*1024: raise HTTPException(413,"Image must be 8 MB or smaller")
     signatures={"image/jpeg":data.startswith(b"\xff\xd8\xff"),"image/png":data.startswith(b"\x89PNG\r\n\x1a\n"),"image/webp":len(data)>12 and data[:4]==b"RIFF" and data[8:12]==b"WEBP"}
     if not signatures[file.content_type]: raise HTTPException(415,"File contents do not match the declared image type")
+    if not decodes_as_image(data): raise HTTPException(415,"The image is damaged or too large to process")
     filename=f"{uuid.uuid4().hex}{allowed[file.content_type]}"
     store_upload(filename, data, file.content_type)
     try:
@@ -532,9 +554,11 @@ async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
             if not cur.rowcount: raise HTTPException(500,"Could not save the try-on request")
         return {"request_id":request_id,"status":"IN_QUEUE","message":"Your try-on is queued."}
     except httpx.HTTPError as exc:
+        timed_out=isinstance(exc,httpx.TimeoutException)
         with db() as con:
             con.execute("DELETE FROM tryon_jobs WHERE request_id=? AND user_id=?",(reservation_id,user["id"]))
             con.commit()
+        if timed_out: raise HTTPException(504,"The try-on provider took too long to respond. Please try again.") from exc
         raise HTTPException(502,"Could not reach the virtual try-on provider") from exc
     except Exception:
         with db() as con:
@@ -542,13 +566,25 @@ async def submit_try_on(payload:TryOnIn,user=Depends(current_user)):
             con.commit()
         raise
 
+TRYON_FAILED="The model could not generate this try-on. Use a clear, front-facing photo of one person and a single garment."
+
+
+def fail_job(request_id:str):
+    with db() as con:
+        con.execute("UPDATE tryon_jobs SET status='FAILED' WHERE request_id=?",(request_id,))
+        con.commit()
+    return {"request_id":request_id,"status":"FAILED","images":[],"error":TRYON_FAILED}
+
+
 @app.get("/api/try-on/{request_id}")
 async def get_try_on(request_id:str,user=Depends(current_user)):
     with db() as con: job=con.execute("SELECT * FROM tryon_jobs WHERE request_id=? AND user_id=?",(request_id,user["id"])).fetchone()
     if not job: raise HTTPException(404,"Try-on request not found")
     if job["status"]=="COMPLETED" and job["result_json"]:
         return {"request_id":request_id,"status":"COMPLETED","images":json.loads(job["result_json"])}
-    key=os.getenv("FAL_KEY")
+    if job["status"]=="FAILED":
+        return {"request_id":request_id,"status":"FAILED","images":[],"error":TRYON_FAILED}
+    key=os.getenv("FAL_KEY","").strip()
     if not key: raise HTTPException(503,"FAL_KEY is not configured")
     headers={"Authorization":f"Key {key}"}
     try:
@@ -565,8 +601,13 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
             if not isinstance(status,str):
                 status="UNKNOWN"
             result_data=None
+            if status=="FAILED" or (status=="COMPLETED" and status_data.get("error")):
+                return fail_job(request_id)
             if status=="COMPLETED":
                 result_response=await client.get(job["response_url"],headers=headers)
+                # A 4xx here means the model rejected the job, so polling again cannot help.
+                if 400<=result_response.status_code<500 and result_response.status_code not in (401,403,408,429):
+                    return fail_job(request_id)
                 if result_response.status_code>=400: raise HTTPException(502,"Try-on completed but result retrieval failed")
                 try:
                     result_data=result_response.json()
@@ -574,6 +615,7 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
                     raise HTTPException(502,"Provider returned an invalid try-on result") from exc
                 if not isinstance(result_data,dict):
                     raise HTTPException(502,"Provider returned an invalid try-on result")
+    except httpx.TimeoutException: raise HTTPException(504,"The try-on provider took too long to respond")
     except httpx.HTTPError: raise HTTPException(502,"Could not reach the virtual try-on provider")
     images=[]
     if result_data:
@@ -583,7 +625,7 @@ async def get_try_on(request_id:str,user=Depends(current_user)):
             image_url=image.get("url")
             if not image_url: continue
             parsed=urlparse(image_url)
-            if parsed.scheme!="https" or not parsed.hostname or not (parsed.hostname=="fal.media" or parsed.hostname.endswith(".fal.media")): continue
+            if parsed.scheme!="https" or not trusted_result_host(parsed.hostname): continue
             try:
                 chunks=[];total=0;too_large=False
                 async with httpx.AsyncClient(timeout=60,follow_redirects=False) as client:

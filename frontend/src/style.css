@@ -28,3 +28,6 @@
   .wardrobe-meta b{overflow-wrap:anywhere}
   .auth-card{padding:28px 22px}
 }
+
+.tryon-preview{max-width:100%;max-height:220px;object-fit:contain;align-self:flex-start}.tryon-progress{display:flex;align-items:center;gap:10px;margin-top:14px;font-size:11px}.tryon-progress progress{flex:1;accent-color:#786747}.tryon-result{display:block;max-width:100%;height:auto}.tryon-download{display:inline-flex;margin-top:12px;text-decoration:none}
+@media(max-width:600px){.tryon-panel{padding:16px}.tryon-inputs{grid-template-columns:1fr}.tryon-inputs input{width:100%;min-width:0}}
